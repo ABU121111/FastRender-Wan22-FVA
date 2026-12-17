@@ -1,0 +1,128 @@
+# FastRender-Wan22-MaskDISTS
+
+将一段白模代理视频和一个或多个已知 RGB 帧转换为完整渲染视频。基础模型为 **Wan2.2-TI2V-5B**。两个阶段都训练 1344×768、24 FPS、158 帧的整段视频。固定从代理起点 `p = 0` 出发，一次 DiT 前向完成预测。训练不依赖 DINO 或文本编码器。
+
+[训练方法与公式](docs/training.md) · [环境、权重和数据](docs/data.md) · [单步验证](docs/preflight.md) · [单卡速度与复现方法](docs/timing.md) · [默认配置](configs/train_maskdists.json) · [等强配置](configs/train_maskdists_equal.json)
+
+## 训练计划
+
+| 项目 | 第一阶段 `stage1` | 第二阶段 `stage2` |
+| --- | --- | --- |
+| 独立视频 | 9,600 | 其余 20,997 |
+| 数据遍历 | 2 轮，每轮重新打乱 | 2 轮，每轮重新打乱 |
+| 已知 RGB | 1 至 6 帧，含首帧，同一视频两轮数量不同 | 仅首帧 |
+| 损失 | 掩码 latent MSE + RGB L1 | 再加 Decoder bottleneck MSE 和 DISTS |
+| 训练参数 | DiT 和参考帧投影 | DiT，冻结额外参考帧投影 |
+| 学习率 | 前 50 步线性升到 2e-5，之后固定 | 固定 1e-5 |
+| 每卡批量 × 梯度累积 | 1 × 2 | 1 × 2 |
+| 8 卡全局批量 | 16 | 16，轮末最后一批含 5 个有效样本 |
+| 优化器更新数 | 1,200 | 2,626 |
+
+给定帧和补帧不参与直接像素监督。第一阶段会跳过包含已知帧的混合 latent 时间组，组内未知 RGB 仍参与 L1。第二阶段用全部 157 张未知帧计算完整 DISTS，每批处理 2 张整图。推理在导出前将参考 RGB 原样写回对应位置。
+
+## 从现有环境启动
+
+```bash
+git clone git@github.com:ShanwenTan/FastRender-Wan22-MaskDISTS.git
+cd FastRender-Wan22-MaskDISTS
+```
+
+沿用[上游项目](https://github.com/ShanwenTan/FastRender-Wan22-DINO-MSE/tree/5959f006ec53c97031e1f687f3d3c6573a5a047e)的相对路径。在根目录准备 `.venv`、`models/Wan2.2-TI2V-5B`、`data/FastRender/train/magpie` 和 `data/FastRender/validation`。第二阶段还需要 `models/vgg16.pth` 与 `models/dists.pt`。已有的环境、权重与数据目录可以用软链接复用。新环境请先看[安装与数据检查](docs/data.md)。
+
+### 默认八卡训练
+
+```bash
+bash scripts/train_maskdists.sh train stage1 &&
+bash scripts/train_maskdists.sh train stage2
+```
+
+启动器使用本机 8 个进程。`PYTHON` 可指定 Python 解释器，`CONFIG` 可指定 JSON 配置，`NPROC_PER_NODE` 可覆盖默认进程数。更换卡数时需核对全局批量、累积次数和校准样本数。两阶段顺序执行，第二阶段加载 `output/MaskDISTS/stage1/last` 的在线 DiT 权重，并初始化自己的优化器。
+
+### 第二阶段的两套梯度目标
+
+以下三个数依次表示 **RGB L1、Decoder、DISTS 对预测 latent 的目标梯度范数比例**。两个视觉项的实际损失系数由 8 条视频校准得到，随后固定。latent MSE 和 RGB L1 系数始终为 1。
+
+| 选择 | 梯度目标 | 输出目录 |
+| --- | --- | --- |
+| [默认训练](configs/train_maskdists.json) | 1 ∶ 0.30 ∶ 0.50 | `output/MaskDISTS/stage2` |
+| [等强实验](configs/train_maskdists_equal.json) | 1 ∶ 1 ∶ 1 | `output/MaskDISTS/stage2_equal` |
+
+若希望复现最新测速采用的等强目标，沿用同一个第一阶段，从以下命令启动第二阶段。两个第二阶段的输出各自独立。
+
+```bash
+CONFIG=configs/train_maskdists_equal.json bash scripts/train_maskdists.sh train stage2
+```
+
+单卡计时使用事先计算的系数。正式训练会重新校准。实际系数可大于 1，校准样本的梯度范数及相对比例保存在该阶段的 `visual_weights.json`。详见[校准方法](docs/training.md#梯度校准)。
+
+## 恢复、验证与记录
+
+在需要恢复的阶段运行对应命令。保持初始配置、进程数和输出目录一致。
+
+```bash
+bash scripts/train_maskdists.sh train stage1 --resume
+bash scripts/train_maskdists.sh train stage2 --resume
+CONFIG=configs/train_maskdists_equal.json bash scripts/train_maskdists.sh train stage2 --resume
+```
+
+- 每 100 步以及阶段末尾保存一次，`last` 指向最近检查点。保存成功后旧检查点会删除。需要长期保留某一步时，请在下次保存前单独归档。
+- 检查点包含在线 DiT、EMA、每个进程的优化器状态及随机数状态。`training_config.json` 记录解析后的配置，`metrics/*.jsonl` 记录每步损失、梯度范数、显存和速度。控制台每 10 步打印一次。
+- 使用 EMA 在 5 条固定长视频上验证，结果保存在 `validation/step-XXXXXX/`，包括预览视频和 `cases.json`。如果验证 PNG 尺寸与原视频不一致，仅读取对应 `render.mp4` 的第 0 帧作为条件，实际参考来源写入验证记录。
+- 默认关闭 W&B 和训练时自动下载。模型文件、数据、日志、检查点、Python 环境和密钥不随仓库分发。
+
+## 单卡预检与性能
+
+仅需 `magpie-00129.tar`。先选择一张空闲卡。以下两个命令各完成一次参数更新，用临时目录验证阶段间的权重交接。预检不写正式训练目录。
+
+```bash
+(
+  export CUDA_VISIBLE_DEVICES=0 NPROC_PER_NODE=1
+  mkdir -p logs
+  probe_dir=$(mktemp -d logs/probe-XXXXXX)
+  bash scripts/train_maskdists.sh preflight stage1 --refs 0 6 37 157 --save-probe "$probe_dir/dit" &&
+  bash scripts/train_maskdists.sh preflight stage2 --load-probe "$probe_dir/dit"
+)
+```
+
+普通预检每卡用 1 条视频，单卡默认解码块大小为 1。若需测量正式八卡每张卡的工作量，请使用[单卡计时脚本](docs/timing.md)。该脚本累积 2 条视频，解码块大小为 2。
+
+| 单张 A800 80GB，两个阶段各实测一步 | 第一阶段 | 第二阶段等强实验 |
+| --- | ---: | ---: |
+| 数据就绪至参数更新结束 | 267.14 秒 | 283.04 秒 |
+| 含首次取数 | 291.70 秒 | 310.02 秒 |
+| 训练区间 GPU 利用率采样均值 | 94.59% | 93.20% |
+| 设备显存采样峰值 | 79.17 GiB | 79.18 GiB |
+| PyTorch 活跃张量峰值 | 68.54 GiB | 68.83 GiB |
+
+单卡测试已完成前向、反向、梯度裁剪、优化器更新和阶段交接。八卡通信、多步稳态吞吐、完整收敛和最终画质仍需在全量环境验证。
+
+## 推理
+
+输入代理需满足原始分辨率、FPS 与帧数约束。`--reference` 为首帧。默认优先读取 EMA，使用 `--weights live` 可选择在线权重。等强实验将路径中的 `stage2` 改为 `stage2_equal`。
+
+```bash
+mkdir -p output
+.venv/bin/python train_large.py render \
+  --checkpoint output/MaskDISTS/stage2/last \
+  --proxy input/proxy.mp4 --reference input/first.png \
+  --output output/render.mp4
+```
+
+可重复附加 `--extra 37=input/frame37.png` 等参数，帧从 0 开始计数。第二阶段主要面向仅首帧推理。逐像素硬固定作用于编码前的图像，MP4 有损压缩可能改变像素。
+
+## 测试与代码入口
+
+```bash
+CUDA_VISIBLE_DEVICES="" .venv/bin/python -m unittest discover -s tests -v
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 .venv/bin/python scripts/cpu_smoke.py
+```
+
+CPU 小模型测试使用真实分片和视觉权重。`scripts/cpu_endpoint.py` 可在缩小空间尺寸下检查真实 5B 模型的端点梯度。缩小尺寸的数值仅用于排查计算链路。
+
+| 模块 | 入口 |
+| --- | --- |
+| 训练、验证和恢复 | [train_large.py](train_large.py) · [training_recovery.py](training_recovery.py) · [validation.py](validation.py) |
+| 视频拆分、掩码和监督 | [solar_pairs.py](solar_pairs.py) · [mask_conditions.py](mask_conditions.py) · [mask_bridge.py](mask_bridge.py) |
+| VAE 重算与 DISTS | [gpu_vae_recompute.py](gpu_vae_recompute.py) · [video_dists.py](video_dists.py) |
+| DiT、精度与优化器 | [wan_velocity.py](wan_velocity.py) · [large_dit.py](large_dit.py) · [forward_precision.py](forward_precision.py) · [bf16_adamw.py](bf16_adamw.py) |
+| 批量和指标 | [training_microbatch.py](training_microbatch.py) · [step_metrics.py](step_metrics.py) |
