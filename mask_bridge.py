@@ -12,6 +12,8 @@ from wan_velocity import wan_velocity
 
 def validate_config(cfg):
     if cfg["stage"] == "stage2":
+        if not 0 <= cfg.get("latent_weight", 1.0) < float("inf"):
+            raise ValueError("Expected a finite, non-negative latent weight")
         opts = cfg["dists"]
         if not opts["scale_schedule"] or any(i not in (1,2) for i in opts["scale_schedule"]):
             raise ValueError("DISTS scale schedule must contain divisors 1 (native) or 2 (half)")
@@ -158,8 +160,10 @@ class MaskBridge(LargeBridge):
     def visual_losses(self, z, target, truth, unknown, weights, latent):
         rgb, bottle, perceptual, parts = self.visual_terms(z, target, truth, unknown, weights)
         lb, ld = self.cfg["visual_weights"]
-        loss = latent + rgb + lb * bottle + ld * perceptual
-        return loss, dict(latent_loss=latent, rgb_l1=rgb, decoder_mse=bottle, dists=perceptual,
+        latent_weighted = self.cfg.get("latent_weight", 1.0) * latent
+        loss = latent_weighted + rgb + lb * bottle + ld * perceptual
+        return loss, dict(latent_loss=latent, latent_weighted=latent_weighted, rgb_l1=rgb,
+                          decoder_mse=bottle, dists=perceptual,
                           dists_texture=parts[0], dists_structure=parts[1],
                           decoder_weighted=lb*bottle, dists_weighted=ld*perceptual)
 

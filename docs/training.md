@@ -71,7 +71,7 @@ a_i\frac{(\mu_{x_i}-\mu_{y_i})^2}{\mu_{x_i}^2+\mu_{y_i}^2+\epsilon}
 
 ```math
 L_D=\frac{1}{|U|}\sum_{t\in U}d_t,\qquad
-L_{\mathrm{stage2}}=L_z+L_1+\lambda_B L_B+\lambda_D L_D.
+L_{\mathrm{stage2}}=0.2\,L_z+L_1+\lambda_B L_B+\lambda_D L_D.
 ```
 
 ## 梯度校准
@@ -88,7 +88,7 @@ L_{\mathrm{stage2}}=L_z+L_1+\lambda_B L_B+\lambda_D L_D.
 
 ## 训练中的分项梯度比
 
-[gradient_ratios.py](../gradient_ratios.py) 使用和校准相同的端点，令 $z'$ 表示预测 latent 去掉固定首帧后的部分。两阶段都记录 latent MSE 和 L1，第二阶段增加 Decoder、DISTS。采用本阶段实际使用的系数 $\lambda_j$，其中 $\lambda_z=\lambda_1=1$。
+[gradient_ratios.py](../gradient_ratios.py) 使用和校准相同的端点，令 $z'$ 表示预测 latent 去掉固定首帧后的部分。两阶段都记录 latent MSE 和 L1，第二阶段增加 Decoder、DISTS。采用本阶段实际使用的系数 $\lambda_j$，其中 $\lambda_1=1$，第一阶段 $\lambda_z=1$，第二阶段 $\lambda_z=0.2$。第二阶段日志保留未加权的 `latent_loss`，同时用 `latent_weighted` 记录实际贡献，`grad_ratio_latent` 只应用一次对应系数。
 
 ```math
 r_j^{\mathrm{obs}} = \frac{|\lambda_j|\,\lVert\nabla_{z'} L_j\rVert_2}{\lVert\nabla_{z'} L_1\rVert_2}.

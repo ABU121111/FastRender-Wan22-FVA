@@ -49,6 +49,7 @@
     },
     "stage2": {
       "max_steps": 2626,
+      "latent_weight": 0.2,
       "learning_rate": 1e-05,
       "output_dir": "output/MaskDISTS/stage2",
       "dists": {

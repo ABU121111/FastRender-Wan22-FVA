@@ -26,7 +26,13 @@ def learning_rate_at_step(cfg, step):
 def config_signature(cfg):
     ignored = {"init_dit", "resume_step", "resume_training", "data_workers", "memory_limit_gib", "allocator_reserve_gib",
                "save_every", "log_every", "output_dir", "validation"}
-    encoded = json.dumps({name: value for name, value in cfg.items() if name not in ignored}, sort_keys=True)
+    settings = {name: value for name, value in cfg.items() if name not in ignored}
+    # Keep stage-one checkpoints compatible with configs predating the stage-two coefficient.
+    if cfg.get("stage") == "stage1" and "stage2" in cfg.get("curriculum", {}):
+        stage2 = cfg["curriculum"]["stage2"].copy()
+        stage2.pop("latent_weight", None)
+        settings["curriculum"] = {**cfg["curriculum"], "stage2": stage2}
+    encoded = json.dumps(settings, sort_keys=True)
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 

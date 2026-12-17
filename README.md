@@ -11,7 +11,7 @@
 | 独立视频 | 9,600 | 其余 20,997 |
 | 数据遍历 | 2 轮，每轮重新打乱 | 2 轮，每轮重新打乱 |
 | 已知 RGB | 1 至 6 帧，含首帧，同一视频两轮数量不同 | 仅首帧 |
-| 损失 | 掩码 latent MSE + RGB L1 | 再加 Decoder bottleneck MSE 和 DISTS |
+| 损失 | 掩码 latent MSE + RGB L1 | 0.2 × 掩码 latent MSE + RGB L1 + 加权 Decoder 和 DISTS |
 | 训练参数 | DiT 和参考帧投影 | DiT，冻结额外参考帧投影 |
 | 学习率 | 前 50 步线性升到 2e-5，之后固定 | 固定 1e-5 |
 | 每卡批量 × 梯度累积 | 1 × 2 | 1 × 2 |
@@ -40,7 +40,7 @@ bash scripts/train_maskdists.sh train stage2
 
 ### 第二阶段的两套梯度目标
 
-以下三个数依次表示 **RGB L1、Decoder、DISTS 对预测 latent 的目标梯度范数比例**。两个视觉项的实际损失系数由 8 条视频校准得到，随后固定。latent MSE 和 RGB L1 系数始终为 1。
+以下三个数依次表示 **RGB L1、Decoder、DISTS 对预测 latent 的目标梯度范数比例**。两个视觉项的实际损失系数由 8 条视频校准得到，随后固定。两套配置的 latent MSE 系数均为第一阶段 1、第二阶段 **0.2**（`curriculum.stage2.latent_weight`）。RGB L1 系数保持 1。第二阶段日志中的 `latent_loss` 是原始 MSE，`latent_weighted` 是计入总损失的加权值。
 
 | 选择 | 梯度目标 | 输出目录 |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ CONFIG=configs/train_maskdists_equal.json bash scripts/train_maskdists.sh train 
 
 ## 恢复、验证与记录
 
-在需要恢复的阶段运行对应命令。保持初始配置、进程数和输出目录一致。
+在需要恢复的阶段运行对应命令。保持初始配置、进程数和输出目录一致。已有的第一阶段检查点可继续使用。若第二阶段已经按旧权重 1 训练，原进程不会自动切换。使用新权重时，从第一阶段 `last` 在空闲的新输出目录启动第二阶段。
 
 ```bash
 bash scripts/train_maskdists.sh train stage1 --resume
@@ -76,7 +76,7 @@ CONFIG=configs/train_maskdists_equal.json bash scripts/train_maskdists.sh train 
 
 | 字段 | 相对 RGB L1 的加权梯度范数 | 阶段 |
 | --- | --- | --- |
-| `grad_ratio_latent` | latent MSE | 两阶段 |
+| `grad_ratio_latent` | 加权 latent MSE（第一阶段 1，第二阶段 0.2） | 两阶段 |
 | `grad_ratio_rgb_l1` | RGB L1，自身为 1 | 两阶段 |
 | `grad_ratio_decoder` | Decoder bottleneck MSE | 第二阶段 |
 | `grad_ratio_dists` | 完整 DISTS | 第二阶段 |

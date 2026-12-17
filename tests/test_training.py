@@ -27,6 +27,39 @@ class MaskTrainingTests(unittest.TestCase):
         self.assertEqual((a["max_steps"],b["max_steps"]),(1200,2626))
         self.assertEqual(b["init_dit"],str(Path(a["output_dir"]) / "last"))
 
+    def test_stage_two_latent_weight_and_gradient_ratios(self):
+        from gradient_ratios import endpoint_ratios
+        from training_recovery import config_signature
+        for path in (DEFAULT_CONFIG, "configs/train_maskdists_equal.json"):
+            first = load_large_config(path, "stage1")
+            self.assertEqual(first.get("latent_weight", 1.), 1.)
+            legacy = copy.deepcopy(first)
+            legacy["curriculum"]["stage2"].pop("latent_weight")
+            self.assertEqual(config_signature(first), config_signature(legacy))
+
+            cfg = load_large_config(path, "stage2")
+            self.assertEqual(cfg["latent_weight"], .2)
+            self.assertNotEqual(config_signature(cfg), config_signature(dict(cfg, latent_weight=1.)))
+            cfg["visual_weights"] = [.4, .1]
+            z = torch.ones(1, 1, 2, 1, 1, requires_grad=True)
+            def losses():
+                model = SimpleNamespace(cfg=cfg, visual_terms=lambda *_: (
+                    z.sum(), 2 * z.sum(), 3 * z.sum(), (z.sum(), 2 * z.sum())))
+                return MaskBridge.visual_losses(model, z, None, None, None, None, 5 * z.sum())
+
+            loss, terms = losses()
+            self.assertAlmostEqual(terms["latent_loss"].item(), 10.)
+            self.assertAlmostEqual(terms["latent_weighted"].item(), 2.)
+            self.assertAlmostEqual(loss.item(), 6.2, places=5)
+            loss.backward()
+            torch.testing.assert_close(z.grad, torch.full_like(z, 3.1))
+            _, terms = losses()
+            ratios = endpoint_ratios(z, terms, cfg["visual_weights"])
+            self.assertAlmostEqual(ratios["grad_ratio_latent"], 1.)
+            self.assertAlmostEqual(ratios["grad_ratio_rgb_l1"], 1.)
+            self.assertAlmostEqual(ratios["grad_ratio_decoder"], .8)
+            self.assertAlmostEqual(ratios["grad_ratio_dists"], .3)
+
     def test_equal_config_only_changes_stage_two_ratios_and_destination(self):
         baseline = json.loads(Path(DEFAULT_CONFIG).read_text())
         alternate = "configs/train_maskdists_equal.json"

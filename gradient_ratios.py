@@ -45,8 +45,9 @@ class GradientRatioProbe:
 
 
 def endpoint_ratios(z, terms, visual_weights):
-    """Compare unscaled endpoint norms times their loss coefficients, as in calibration."""
-    items = [("latent", terms["latent_loss"], 1.), ("rgb_l1", terms["rgb_l1"], 1.)]
+    """Compare the weighted contributions at the same prediction, relative to L1."""
+    latent = terms.get("latent_weighted", terms["latent_loss"])
+    items = [("latent", latent, 1.), ("rgb_l1", terms["rgb_l1"], 1.)]
     if "decoder_mse" in terms:
         decoder, dists = visual_weights
         items.extend([("decoder", terms["decoder_mse"], decoder), ("dists", terms["dists"], dists)])
