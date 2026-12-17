@@ -114,6 +114,9 @@ class MaskBridge(LargeBridge):
         loss, components = self.losses(z, pair["target"], known)
         components["references"] = loss.new_tensor(len(known))
         keep = int(sample_mask is None or sample_mask[0])
+        probe = getattr(self, "ratio_probe", None)
+        if keep and probe is not None:
+            probe.capture(z, pair["target"], known)
         self.loss_components = {k: v.detach() * keep for k,v in components.items()}
         self.per_sample_metrics = [(loss.detach(), 0., 1, len(pair["target"]))]
         return loss * keep

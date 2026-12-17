@@ -70,6 +70,19 @@ CONFIG=configs/train_maskdists_equal.json bash scripts/train_maskdists.sh train 
 - 使用 EMA 在 5 条固定长视频上验证，结果保存在 `validation/step-XXXXXX/`，包括预览视频和 `cases.json`。如果验证 PNG 尺寸与原视频不一致，仅读取对应 `render.mp4` 的第 0 帧作为条件，实际参考来源写入验证记录。
 - 默认关闭 W&B 和训练时自动下载。模型文件、数据、日志、检查点、Python 环境和密钥不随仓库分发。
 
+### 训练中的分项梯度比
+
+默认在正式训练的第 1 步、每 100 步（跟随 `save_every`）和最后一步，取主卡首条有效训练样本。控制台与当前阶段 `metrics/*.jsonl` 同步记录以下字段。
+
+| 字段 | 相对 RGB L1 的加权梯度范数 | 阶段 |
+| --- | --- | --- |
+| `grad_ratio_latent` | latent MSE | 两阶段 |
+| `grad_ratio_rgb_l1` | RGB L1，自身为 1 | 两阶段 |
+| `grad_ratio_decoder` | Decoder bottleneck MSE | 第二阶段 |
+| `grad_ratio_dists` | 完整 DISTS | 第二阶段 |
+
+取值位置是预测 latent，排除固定的首帧。单条样本的实际比值会随训练波动。记录器在参数更新后用本步预测副本单独计算，不更新权重。采样步会额外执行冻结 VAE 等计算。未采样的行省略这些字段。可用 `GRAD_RATIO_EVERY=200` 调低采样频率，`GRAD_RATIO_EVERY=0` 关闭，均无需更改训练配置或检查点。参见[测量方法与开销](docs/training.md#训练中的分项梯度比)。
+
 ## 单卡预检与性能
 
 仅需 `magpie-00129.tar`。先选择一张空闲卡。以下两个命令各完成一次参数更新，用临时目录验证阶段间的权重交接。预检不写正式训练目录。

@@ -86,6 +86,20 @@ L_{\mathrm{stage2}}=L_z+L_1+\lambda_B L_B+\lambda_D L_D.
 - `visual_weights.json` 中 `norms` 每行依次为 L1、Decoder、DISTS 的原始梯度范数。`weights` 为两个系数。`weighted_ratios_to_l1` 记录逐样本比例，`within_unit_interval` 记录系数是否在 0 到 1 内。恢复训练时直接读取原文件。
 - 非有限或过小的校准梯度会触发报错。训练日志中的 `grad_norm` 是四项合并后、裁剪前的全局参数梯度范数。它与上述端点梯度范数测量的位置不同。
 
+## 训练中的分项梯度比
+
+[gradient_ratios.py](../gradient_ratios.py) 使用和校准相同的端点，令 $z'$ 表示预测 latent 去掉固定首帧后的部分。两阶段都记录 latent MSE 和 L1，第二阶段增加 Decoder、DISTS。采用本阶段实际使用的系数 $\lambda_j$，其中 $\lambda_z=\lambda_1=1$。
+
+```math
+r_j^{\mathrm{obs}} = \frac{|\lambda_j|\,\lVert\nabla_{z'} L_j\rVert_2}{\lVert\nabla_{z'} L_1\rVert_2}.
+```
+
+正式训练默认在第 1 步、`save_every` 的整数倍和最后一步测量。取 rank 0 首条真实样本，沿用其参考帧、掩码、目标视频和当步 DISTS 尺度。以更新前的预测副本为输入，更新完成后只重算冻结的损失分支。各项分别对独立的 latent 叶子张量反传。不会重新运行 DiT，测量不进入训练梯度、裁剪、优化器、EMA 或系数校准。测量时隔离 PyTorch 随机数状态。该值是单样本端点比值，不能代表全局批量或 DiT 各参数的梯度比。
+
+`metrics/*.jsonl` 中的字段为 `grad_ratio_latent`、`grad_ratio_rgb_l1`、`grad_ratio_decoder` 和 `grad_ratio_dists`。若基准范数为零或非有限数，对应比值记作 `null`。未测量步不填充旧值。日志测量失败时给出警告并跳过本次数据。原有 `grad_norm` 仍然是裁剪前的合并参数梯度范数。
+
+抽样步骤额外消耗解码、显存和反传时间，其他卡可能等待主卡。`step_time_s` 的训练计时在额外测量前结束。预检与单卡测速默认关闭该采样。设置环境变量 `GRAD_RATIO_EVERY=N` 可指定正整数间隔，取 0 完全关闭此日志，不改变现有检查点配置签名。
+
 ## 5. 优化、显存和验证
 
 每卡每次前后向处理 1 条视频，每步累积 2 次，共 8 卡。第一阶段每轮 600 步。第二阶段每轮 1,313 步，最后一批仅 5 个真实样本，其余位置填零权重样本以保持各卡同步。尾批按有效数量归一化。BF16 AdamW 使用随机舍入，权重衰减 0.01，参数梯度全局范数裁剪阈值 1，EMA 衰减 0.995。

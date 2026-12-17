@@ -21,6 +21,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.utils.data import DataLoader
 
 from bf16_adamw import BF16AdamW, clip_sharded_grad_norm_
+from gradient_ratios import GradientRatioProbe, sample_due
 from large_dit import GIB, check_memory_budget, configure_memory_budget, load_dit, save_dit
 from mask_bridge import MaskBridge, calibrate, validate_config
 from proxy_types import PROXY_TYPES
@@ -198,6 +199,8 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
     model.train()
     model.eval_conditioning_encoders()
     limit = probe_steps or cfg["max_steps"]
+    # Logging options are independent of the checkpoint configuration signature.
+    ratio_every = int(os.environ.get("GRAD_RATIO_EVERY", cfg["save_every"])) if not probe_steps else 0
     if accelerator.is_main_process:
         if not probe_steps:
             (out / "training_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
@@ -247,6 +250,8 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
                 restore_training_rng(recovered, model, device)
                 recovered = None
             model.update = step
+            ratio_due = accelerator.is_main_process and sample_due(step + 1, limit, ratio_every)
+            model.ratio_probe = GradientRatioProbe() if ratio_due else None
             torch.cuda.reset_peak_memory_stats(device)
             batch_records, loss_components = backward_training_batch(
                 model, pairs, accelerator,
@@ -281,6 +286,13 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
             now = time.monotonic()
             elapsed = now - started_at
             step_time = max(now - step_started_at, 1e-9)
+            if model.ratio_probe is not None:
+                probe, model.ratio_probe = model.ratio_probe, None
+                ratios = probe.finish(model)
+                metrics.update(ratios)
+                if ratios:
+                    detail = " ".join(f"{name}={value:.6g}" for name, value in ratios.items())
+                    print(f"step={step} endpoint gradients (rank 0, one clip) {detail}", flush=True)
             if logger is not None:
                 logger.record({
                     **metrics, **memory, "step": step, "epoch": epoch + 1,
