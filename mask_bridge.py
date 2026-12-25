@@ -217,7 +217,11 @@ def calibrate(model, data, cfg, out, probe):
     if "visual_weights" in cfg or cfg.get("resume_step"):
         weights = cfg.get("visual_weights")
         if weights is None:
-            weights = json.loads(path.read_text())["weights"]
+            if "fva" in cfg and not path.exists():
+                # Older FVA runs stored an additional calibrated coefficient.
+                weights = json.loads((out / "fva_weights.json").read_text())["weights"][:2]
+            else:
+                weights = json.loads(path.read_text())["weights"]
         if len(weights) != 2 or not all(0 < w < float("inf") for w in weights):
             raise ValueError("Expected positive finite decoder and DISTS coefficients")
         cfg["visual_weights"] = weights
@@ -229,7 +233,13 @@ def calibrate(model, data, cfg, out, probe):
     local = []
     for i in range(rank, count, world):
         model.update = i
-        row = model.calibration_norms(data[i])
+        index = i
+        if "fva" in cfg:
+            # Spread calibration across distinct videos and short-clip offsets.
+            segments = cfg["segments_per_video"]
+            sources = len(data) // segments
+            index = (i * sources // count) * segments + i % segments
+        row = model.calibration_norms(data[index])
         local.append(row)
         print(f"calibration sample={i} norms={row.tolist()}", flush=True)
     gathered = [torch.empty_like(torch.stack(local)) for _ in range(world)]

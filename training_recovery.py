@@ -68,7 +68,17 @@ def load_training_state(checkpoint, optimizer, cfg, *, step, rank, world_size):
     if missing:
         raise FileNotFoundError(f"Missing trainer state for ranks {missing}: {checkpoint}")
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if (state["step"], state["world_size"], state["config_signature"]) != (step, world_size, config_signature(cfg)):
+    matches = state["config_signature"] == config_signature(cfg)
+    legacy_path = checkpoint.parent / "fva_weights.json"
+    if not matches and "fva" in cfg and legacy_path.is_file():
+        # Verify the previous release's signature without applying its FVA weight.
+        old_weights = json.loads(legacy_path.read_text())["weights"]
+        if len(old_weights) == 3:
+            legacy = dict(cfg, fva_weight=old_weights[2], fva_ratio=0.1, curriculum=cfg["curriculum"].copy())
+            for stage in ("stage1", "stage2"):
+                legacy["curriculum"][stage] = dict(cfg["curriculum"][stage], fva_ratio=0.1)
+            matches = state["config_signature"] == config_signature(legacy)
+    if (state["step"], state["world_size"]) != (step, world_size) or not matches:
         raise ValueError("Trainer checkpoint requires the original configuration and world size")
     optimizer.load_rank_state_dict(state.pop("optimizer"))
     return state

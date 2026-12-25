@@ -48,15 +48,13 @@
       "output_dir": "output/FVA/stage1",
       "frames": 33,
       "segments_per_video": 5,
-      "epochs": 1,
-      "fva_ratio": 0.1
+      "epochs": 1
     },
     "stage2": {
       "max_steps": 2626,
       "learning_rate": 1e-05,
       "output_dir": "output/FVA/stage2",
-      "segments_per_video": 1,
-      "fva_ratio": 0.1
+      "segments_per_video": 1
     }
   },
   "memory_limit_gib": 79.2,
@@ -96,5 +94,6 @@
     "r_min": 0.5,
     "r_max": 0.75,
     "change_boost": 2.0
-  }
+  },
+  "fva_weight": 0.2
 }

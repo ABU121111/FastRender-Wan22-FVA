@@ -24,7 +24,7 @@ from bf16_adamw import BF16AdamW, clip_sharded_grad_norm_
 from gradient_ratios import GradientRatioProbe, sample_due
 from large_dit import GIB, check_memory_budget, configure_memory_budget, load_dit, save_dit
 from mask_bridge import MaskBridge, calibrate, validate_config
-from fva_bridge import FVABridge, calibrate_fva, validate_fva_config
+from fva_bridge import FVABridge, validate_fva_config
 from proxy_types import PROXY_TYPES
 from solar_pairs import read_clip, read_ref
 from step_metrics import StepLogger, collect_step_metrics
@@ -200,11 +200,11 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
             optimizer.initialize_ema()
         load_dit(model, cfg["init_dit"])
         accelerator.print(f"Loaded {cfg['init_dit']}")
-    if fva:
-        calibrate_fva(model, data, cfg, out, probe_steps)
-        check_memory_budget(device, cfg["memory_limit_gib"])
-    elif model.stage2:
+    if model.use_visual:
         calibrate(model, data, cfg, out, probe_steps)
+    if fva:
+        accelerator.print(f"Fixed FVA loss weight: {cfg['fva_weight']}")
+        check_memory_budget(device, cfg["memory_limit_gib"])
     if probe_steps and cfg.get("preflight_reserve_optimizer_state", False):
         optimizer.reserve_state_for_preflight()
     model.train()

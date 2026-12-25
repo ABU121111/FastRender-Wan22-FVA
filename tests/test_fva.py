@@ -1,7 +1,10 @@
 """Regression checks for the production FVA path, without model downloads."""
 
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -12,6 +15,8 @@ from bf16_adamw import BF16AdamW
 from forward_precision import configure_wan_bf16
 from fva import alignment_loss, change_statistics, sample_indices, teacher_input, token_weights
 from fva_bridge import FVABridge
+from mask_bridge import calibrate
+from training_recovery import config_signature, load_training_state, training_state_path
 from solar_pairs import segment_ranges
 from train_large import DEFAULT_CONFIG, load_large_config
 
@@ -27,8 +32,32 @@ class FVATests(TestCase):
             self.assertEqual(cfg["max_steps"], ((size + 15) // 16) * cfg["epochs"])
             self.assertEqual(cfg["fva"]["layers"], [8, 16, 24])
             self.assertEqual(cfg["latent_weight"], 1)
+            self.assertEqual(cfg["fva_weight"], 0.2)
+            self.assertNotIn("fva_ratio", cfg)
             self.assertEqual(cfg["memory_limit_gib"], 79.2)
             self.assertEqual(cfg["allocator_reserve_gib"], 0)
+
+    def test_resume_uses_fixed_weight_even_with_legacy_calibration(self):
+        cfg = load_large_config(DEFAULT_CONFIG, "stage1")
+        cfg["resume_step"] = 100
+        previous = dict(cfg, visual_weights=[.4, .05], fva_weight=.007, fva_ratio=.1,
+                        curriculum=cfg["curriculum"].copy())
+        for stage in ("stage1", "stage2"):
+            previous["curriculum"][stage] = dict(cfg["curriculum"][stage], fva_ratio=.1)
+        with TemporaryDirectory() as tmp, patch("torch.distributed.get_rank", return_value=0), \
+                patch("torch.distributed.get_world_size", return_value=1):
+            out = Path(tmp)
+            checkpoint = out / "step-000100"
+            checkpoint.mkdir()
+            (out / "fva_weights.json").write_text(json.dumps({"weights": [.4, .05, .007]}))
+            torch.save(dict(step=100, world_size=1, optimizer=[], config_signature=config_signature(previous)),
+                       training_state_path(checkpoint, 0))
+            calibrate(Mock(), [], cfg, out, False)
+            load_training_state(checkpoint, Mock(), cfg, step=100, rank=0, world_size=1)
+            self.assertEqual(cfg["visual_weights"], [.4, .05])
+            self.assertEqual(cfg["fva_weight"], .2)
+            with self.assertRaises(ValueError):
+                load_training_state(checkpoint, Mock(), dict(cfg, seed=999), step=100, rank=0, world_size=1)
 
     def test_mixture_and_sampled_future(self):
         proxy = torch.zeros(1, 48, 41, 48, 84)
