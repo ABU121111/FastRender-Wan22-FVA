@@ -67,6 +67,7 @@ def capture_training_state(optimizer, model, device, cfg, *, step, world_size):
     return {
         "step": step, "world_size": world_size, "config_signature": config_signature(cfg),
         "optimizer": optimizer.rank_state_dict(),
+        **({"fva_weight": cfg["fva_weight"]} if "fva" in cfg and "fva_ratio" in cfg else {}),
         "python_rng": random.getstate(),
         "numpy_rng": (algorithm, torch.from_numpy(values.astype(np.int64)), position, has_gauss, cached_gaussian),
         "torch_rng": torch.get_rng_state(),
@@ -83,9 +84,16 @@ def load_training_state(checkpoint, optimizer, cfg, *, step, rank, world_size):
     if missing:
         raise FileNotFoundError(f"Missing trainer state for ranks {missing}: {checkpoint}")
     state = torch.load(path, map_location="cpu", weights_only=True)
-    matches = matches_training_config(state["config_signature"], cfg)
+    saved_weight = state.get("fva_weight")
+    candidate = dict(cfg, fva_weight=saved_weight) if saved_weight is not None else cfg
+    matches = matches_training_config(state["config_signature"], candidate)
+    if not matches and "fva" in cfg and saved_weight is None and "fva_ratio" in cfg:
+        # Previous default was a constant 0.2. Recalibrate after restoring its EMA.
+        legacy_fixed = dict(cfg, fva_weight=0.2)
+        legacy_fixed.pop("fva_ratio")
+        matches = matches_training_config(state["config_signature"], legacy_fixed)
     legacy_path = checkpoint.parent / "fva_weights.json"
-    if not matches and "fva" in cfg and legacy_path.is_file():
+    if not matches and "fva" in cfg and saved_weight is None and legacy_path.is_file():
         # Verify the previous release's signature without applying its FVA weight.
         old_weights = json.loads(legacy_path.read_text())["weights"]
         if len(old_weights) == 3:
@@ -96,6 +104,8 @@ def load_training_state(checkpoint, optimizer, cfg, *, step, rank, world_size):
     if (state["step"], state["world_size"]) != (step, world_size) or not matches:
         raise ValueError("Trainer checkpoint requires the original configuration and world size")
     optimizer.load_rank_state_dict(state.pop("optimizer"))
+    if saved_weight is not None:
+        cfg["fva_weight"] = saved_weight
     return state
 
 

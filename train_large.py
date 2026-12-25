@@ -24,7 +24,7 @@ from bf16_adamw import BF16AdamW, clip_sharded_grad_norm_
 from gradient_ratios import GradientRatioProbe, sample_due
 from large_dit import check_memory_budget, configure_memory_budget, load_dit, save_dit
 from mask_bridge import MaskBridge, calibrate, validate_config
-from fva_bridge import FVABridge, validate_fva_config
+from fva_bridge import FVABridge, calibrate_alignment, validate_fva_config
 from proxy_types import PROXY_TYPES
 from solar_pairs import read_clip, read_ref
 from step_metrics import StepLogger, collect_step_metrics
@@ -42,6 +42,9 @@ LEGACY_CONFIG = "configs/train_maskdists.json"
 
 def load_large_config(path, stage=None):
     cfg = load_config(path, stage)
+    if "fva" in cfg:
+        # A resolved training_config.json may contain a previous run's coefficient.
+        cfg.pop("fva_weight", None)
     if cfg.get("stage") == "stage2":
         cfg["init_dit"] = str(Path(cfg["curriculum"]["stage1"]["output_dir"]) / "last")
     validate_video_shape(cfg)
@@ -203,19 +206,12 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
         accelerator.print(f"Loaded {cfg['init_dit']}")
     if model.use_visual:
         calibrate(model, data, cfg, out, probe_steps)
-    if fva:
-        accelerator.print(f"Fixed FVA loss weight: {cfg['fva_weight']}")
-        check_memory_budget(device, cfg["memory_limit_gib"])
     if probe_steps and cfg.get("preflight_reserve_optimizer_state", False):
         optimizer.reserve_state_for_preflight()
-    model.train()
-    model.eval_conditioning_encoders()
     limit = probe_steps or cfg["max_steps"]
     # Logging options are independent of the checkpoint configuration signature.
     ratio_every = int(os.environ.get("GRAD_RATIO_EVERY", cfg["save_every"])) if not probe_steps else 0
     if accelerator.is_main_process:
-        if not probe_steps:
-            (out / "training_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         print(
             f"{cfg['stage']} · {len(data)} samples · {sum(p.numel() for p in parameters):,} trainable DiT parameters "
             f"· {cfg['learning_rate']:.2g} LR · {ranks} GPUs × {batch} samples × {accumulation} accumulation "
@@ -223,8 +219,6 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
             f"· loss forward batch {cfg.get('loss_micro_batch_size', cfg['micro_batch_size'])}",
             flush=True,
         )
-    started_at = time.monotonic()
-    step_started_at = started_at
     step = cfg.get("resume_step", 0)
     recovered = None
     if step:
@@ -245,6 +239,17 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
     if step == limit:
         validate_checkpoint(model, optimizer, cfg, cases, out / f"step-{step:06d}")
         return
+    if fva:
+        # Restore EMA before calibrating a checkpoint from the fixed-weight release.
+        calibrate_alignment(model, data, cfg, out, probe_steps)
+        accelerator.print(f"FVA target gradient ratio={cfg['fva_ratio']} weight={cfg['fva_weight']:.8g}")
+        check_memory_budget(device, cfg["memory_limit_gib"])
+    model.train()
+    model.eval_conditioning_encoders()
+    if accelerator.is_main_process and not probe_steps:
+        (out / "training_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    started_at = time.monotonic()
+    step_started_at = started_at
     for epoch in range(cfg["epochs"]):
         model.epoch = epoch
         loader.set_epoch(epoch)

@@ -1,14 +1,19 @@
 """Single-step proxy rendering with an EMA teacher used only for training."""
 
+import json
 import random
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from fva import alignment_loss, future_time, make_projector, sample_indices, teacher_input, token_weights
+from fva import (
+    alignment_loss, change_statistics, future_time, make_projector, sample_indices,
+    teacher_input, token_weights,
+)
 from large_dit import WanDenoiser
-from mask_bridge import MaskBridge
+from mask_bridge import MaskBridge, pixel_l1
 from mask_conditions import masked_mse, supervision
 from train_bridge import fix_reference, preprocess_rgb_video
 from wan_velocity import wan_velocity
@@ -31,8 +36,8 @@ def validate_fva_config(cfg):
     if (not visual["scale_schedule"] or any(scale not in (1, 2) for scale in visual["scale_schedule"])
             or visual["calibration_samples"] <= 0 or type(opts["stride"]) is not int):
         raise ValueError("Invalid DISTS scales, calibration sample count or FVA stride")
-    if not 0 < cfg["fva_weight"] < float("inf"):
-        raise ValueError("Expected a positive finite fixed FVA weight")
+    if not 0 < cfg["fva_ratio"] < float("inf"):
+        raise ValueError("Expected a positive finite FVA-to-RGB gradient ratio")
     if min(visual["decoder_ratio"], visual["dists_ratio"], visual["microbatch"]) <= 0:
         raise ValueError("Invalid gradient ratios or DISTS batch")
     limit = cfg["memory_limit_gib"]
@@ -122,3 +127,81 @@ class FVABridge(MaskBridge):
         self.loss_components = {k: v.detach() * keep for k, v in values.items()}
         self.per_sample_metrics = [(loss.detach(), 0., 1, len(pair["target"]))]
         return loss * keep
+
+    def alignment_norms(self, pair):
+        """Measure both gradients on the same per-example, pre-FSDP-reduction activations."""
+        inputs, truth, targets, _ = self.prepare_alignment(pair)
+        del truth
+        frames = pair["target"]
+        active, groups = supervision(len(frames), self.model_frames, (0,), inputs[0].device)
+        norms = []
+
+        def record(grad):
+            # Wan patch_embedding is [B, D, T, H, W]. Exclude the fixed anchor.
+            norms.append(torch.linalg.vector_norm(grad[:, :, 1:], dtype=torch.float32))
+
+        def tap(_module, _args, patches):
+            if patches.requires_grad:
+                patches.register_hook(record)
+
+        # Reuse the same teacher, mixture and indices for both independent passes.
+        # Keep both output paths in backward so all sharded modules participate.
+        try:
+            with self.denoiser.dit.patch_embedding.register_forward_hook(tap):
+                self.zero_grad(set_to_none=True)
+                z, pred = self.online(inputs)
+                x = self.decode(z)[:, :, :len(frames)]
+                y = preprocess_rgb_video(frames, z.device, z.dtype)
+                anchor = preprocess_rgb_video([pair["reference"]], z.device, z.dtype)
+                changes, _ = change_statistics(x, y, anchor)
+                weights = token_weights(inputs[-1], changes, groups, self.cfg["fva"]["change_boost"])
+                rgb = checkpoint(pixel_l1, x, y, active, use_reentrant=False, preserve_rng_state=False)
+                (rgb + sum(p[0, 0, 0] * 0 for p in pred)).backward()
+                del rgb, z, pred, x, y, anchor, changes
+
+                self.zero_grad(set_to_none=True)
+                z, pred = self.online(inputs)
+                loss = alignment_loss(pred, targets, weights)
+                (loss + z[0, 0, 1, 0, 0] * 0).backward()
+        finally:
+            self.zero_grad(set_to_none=True)
+        if len(norms) != 2:
+            raise RuntimeError(f"Expected two shared patch gradients, got {len(norms)}")
+        return torch.stack(norms).detach()
+
+
+def calibrate_alignment(model, data, cfg, out, probe):
+    """Fit a single coefficient per stage, preserving the median per-clip ratio."""
+    if "fva_weight" in cfg:
+        if not 0 < cfg["fva_weight"] < float("inf"):
+            raise ValueError("Invalid restored FVA coefficient")
+        return
+    rank, world = dist.get_rank(), dist.get_world_size()
+    count = world if probe else cfg["dists"]["calibration_samples"]
+    if count < world or count % world or count > len(data):
+        raise ValueError("FVA calibration needs a multiple of the GPU count within the dataset")
+    segments = cfg["segments_per_video"]
+    sources = len(data) // segments
+    model.eval()
+    local = torch.stack([
+        model.alignment_norms(data[(i * sources // count) * segments + i % segments])
+        for i in range(rank, count, world)
+    ])
+    gathered = [torch.empty_like(local) for _ in range(world)]
+    dist.all_gather(gathered, local)
+    norms = torch.stack(gathered, dim=1).reshape(count, 2)
+    if not torch.isfinite(norms).all() or (norms <= 1e-12).any():
+        raise RuntimeError(f"Invalid RGB/FVA patch gradient norms: {norms.tolist()}")
+    rgb, fva = norms.unbind(1)
+    weight = cfg["fva_ratio"] * torch.quantile(rgb / fva, 0.5)
+    if not 0 < weight.item() < float("inf"):
+        raise RuntimeError("Invalid FVA calibration coefficient")
+    cfg["fva_weight"] = weight.item()
+    if rank == 0 and not probe:
+        report = {
+            "target_ratio": cfg["fva_ratio"], "weight": cfg["fva_weight"],
+            "norm_columns": ["rgb_l1_patch_output", "fva_patch_output"],
+            "norms": norms.tolist(), "weighted_ratios_to_l1": (weight * fva / rgb).tolist(),
+        }
+        (out / "fva_calibration.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    dist.barrier()

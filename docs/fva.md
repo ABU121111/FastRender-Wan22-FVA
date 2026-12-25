@@ -27,7 +27,15 @@
 
 ## 损失和显存
 
-两个阶段的 latent MSE 与 RGB L1 系数均为 1，FVA 系数固定为 **0.2**。三层对齐损失先等权平均，再乘一次 0.2 加入总损失。每阶段开始用 8 条样本校准 Decoder 与 DISTS，在预测 latent 上相对 RGB L1 的目标梯度范数比例分别为 0.30 和 0.50。校准结果写入 `visual_weights.json`。从上一版检查点恢复时只沿用原先的 Decoder 和 DISTS 系数，FVA 仍使用 0.2。
+两个阶段的 latent MSE 与 RGB L1 系数均为 1。每阶段开始时用 8 条样本校准。Decoder 与 DISTS 在预测 latent 上相对 RGB L1 的目标梯度范数比例分别为 0.30 和 0.50，结果写入 `visual_weights.json`。
+
+三层 FVA 损失先等权平均。由于 FVA 的梯度不经过最终预测 latent，在 DiT 的 `patch_embedding` 输出上比较两项梯度，排除首帧。每条样本分别计算 RGB L1 和 FVA 对这些特征的梯度范数，记作 g_RGB 和 g_FVA。两次反传之间清空梯度，校准不执行优化器更新。各卡收集每条样本的结果后，按下式确定该阶段的系数。
+
+```text
+λ_FVA = 0.2 × median(g_RGB / g_FVA)
+```
+
+`fva_ratio` 是目标比例。实际系数、各样本梯度范数及加权比例写入 `fva_calibration.json`。系数在阶段内固定，实际梯度比例可随训练变化。新版检查点恢复该系数。旧版检查点恢复原有 Decoder 和 DISTS 系数、在线模型和 EMA 后，在下一次更新前单独校准 FVA。
 
 训练日志包含 fva_loss、fva_weighted、teacher_r、change_rgb_l1 和各项重建误差。验证结果写入 validation/step-*/cases.json。训练和验证都记录显存估算。推理跳过教师前向和投影头。
 

@@ -95,5 +95,5 @@
     "r_max": 0.75,
     "change_boost": 2.0
   },
-  "fva_weight": 0.2
+  "fva_ratio": 0.2
 }

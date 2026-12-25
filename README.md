@@ -8,7 +8,9 @@
 | 有效帧 → 补齐 | 31 或 32 → 33 | 158 → 161 |
 | 轮数和更新数 | 1 轮，共 3,000 步 | 2 轮，共 2,626 步 |
 | 学习率 | 前 50 步预热至 2e-5 | 1e-5 |
-| 损失 | Latent MSE、RGB L1、Decoder、DISTS、0.2 × FVA | 同左 |
+| 损失 | Latent MSE、RGB L1、Decoder、DISTS、FVA | 同左 |
+
+每阶段开始时，使用 8 条样本校准损失系数。FVA 相对 RGB L1 的目标梯度范数比例为 **0.2**，在 DiT 输入投影的后续帧特征上测量。实际系数见各阶段的 `fva_calibration.json`，阶段内保持不变。Decoder 与 DISTS 仍在预测 latent 上校准。
 
 ### 正式训练
 

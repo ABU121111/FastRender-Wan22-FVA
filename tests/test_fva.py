@@ -14,7 +14,7 @@ from diffsynth.models.wan_video_dit import WanModel
 from bf16_adamw import BF16AdamW
 from forward_precision import configure_wan_bf16
 from fva import alignment_loss, change_statistics, sample_indices, teacher_input, token_weights
-from fva_bridge import FVABridge
+from fva_bridge import FVABridge, calibrate_alignment
 from large_dit import GIB, check_memory_budget, configure_memory_budget
 from mask_bridge import calibrate
 from training_recovery import config_signature, load_training_state, matches_training_config, training_state_path
@@ -34,8 +34,8 @@ class FVATests(TestCase):
             self.assertEqual(cfg["max_steps"], ((size + 15) // 16) * cfg["epochs"])
             self.assertEqual(cfg["fva"]["layers"], [8, 16, 24])
             self.assertEqual(cfg["latent_weight"], 1)
-            self.assertEqual(cfg["fva_weight"], 0.2)
-            self.assertNotIn("fva_ratio", cfg)
+            self.assertEqual(cfg["fva_ratio"], 0.2)
+            self.assertNotIn("fva_weight", cfg)
             for name in ("vae_encoder_chunk_size", "decoder_chunk_size", "decoder_gpu_cache_tail",
                          "decoder_max_gpu_cache_tail", "decoder_retain_lowres_stages", "decoder_prefetch_cache"):
                 self.assertEqual(cfg[name], mask[name], name)
@@ -86,7 +86,48 @@ class FVATests(TestCase):
         self.assertTrue(matches_training_config(signature, cfg))
         self.assertFalse(matches_training_config(signature, dict(cfg, fva_weight=.4)))
 
-    def test_resume_uses_fixed_weight_even_with_legacy_calibration(self):
+    def test_calibration_uses_per_clip_median_and_restores_weight(self):
+        cfg = load_large_config(DEFAULT_CONFIG, "stage1")
+        model = Mock()
+        model.alignment_norms.return_value = torch.tensor([2., 8.])
+
+        def gather(rows, local):
+            for index, row in enumerate(rows):
+                row.copy_(local)
+                if index == 7:
+                    row[0, 1] = 800.  # One outlier should not change the median.
+
+        with TemporaryDirectory() as tmp, patch("torch.distributed.get_rank", return_value=0), \
+                patch("torch.distributed.get_world_size", return_value=8), \
+                patch("torch.distributed.all_gather", side_effect=gather), patch("torch.distributed.barrier"):
+            out = Path(tmp)
+            calibrate_alignment(model, list(range(40)), cfg, out, False)
+            self.assertAlmostEqual(cfg["fva_weight"], .05)
+            report = json.loads((out / "fva_calibration.json").read_text())
+            self.assertEqual(report["target_ratio"], .2)
+            self.assertAlmostEqual(report["weighted_ratios_to_l1"][0], .2)
+            checkpoint = out / "step-000010"
+            checkpoint.mkdir()
+            torch.save(dict(step=10, world_size=1, optimizer=[], config_signature=config_signature(cfg),
+                            fva_weight=cfg.pop("fva_weight")), training_state_path(checkpoint, 0))
+            load_training_state(checkpoint, Mock(), cfg, step=10, rank=0, world_size=1)
+            calibrate_alignment(model, [], cfg, out, False)
+            model.alignment_norms.assert_called_once()
+            self.assertAlmostEqual(cfg["fva_weight"], .05)
+
+    def test_fixed_weight_checkpoint_needs_new_calibration(self):
+        cfg = load_large_config(DEFAULT_CONFIG, "stage2")
+        previous = dict(cfg, fva_weight=.2)
+        previous.pop("fva_ratio")
+        with TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "step-000010"
+            checkpoint.mkdir()
+            torch.save(dict(step=10, world_size=1, optimizer=[], config_signature=config_signature(previous)),
+                       training_state_path(checkpoint, 0))
+            load_training_state(checkpoint, Mock(), cfg, step=10, rank=0, world_size=1)
+            self.assertNotIn("fva_weight", cfg)
+
+    def test_legacy_calibration_restores_only_visual_weights(self):
         cfg = load_large_config(DEFAULT_CONFIG, "stage1")
         cfg["resume_step"] = 100
         previous = dict(cfg, visual_weights=[.4, .05], fva_weight=.007, fva_ratio=.1,
@@ -104,7 +145,7 @@ class FVATests(TestCase):
             calibrate(Mock(), [], cfg, out, False)
             load_training_state(checkpoint, Mock(), cfg, step=100, rank=0, world_size=1)
             self.assertEqual(cfg["visual_weights"], [.4, .05])
-            self.assertEqual(cfg["fva_weight"], .2)
+            self.assertNotIn("fva_weight", cfg)
             with self.assertRaises(ValueError):
                 load_training_state(checkpoint, Mock(), dict(cfg, seed=999), step=100, rank=0, world_size=1)
 
