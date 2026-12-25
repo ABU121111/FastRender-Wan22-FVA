@@ -35,8 +35,11 @@ def validate_fva_config(cfg):
         raise ValueError("Expected a positive finite fixed FVA weight")
     if min(visual["decoder_ratio"], visual["dists_ratio"], visual["microbatch"]) <= 0:
         raise ValueError("Invalid gradient ratios or DISTS batch")
-    if not 0 <= cfg["allocator_reserve_gib"] < cfg["memory_limit_gib"] <= 79.2:
-        raise ValueError("Invalid allocator reserve or device budget above 79.2 GiB")
+    limit = cfg["memory_limit_gib"]
+    if limit != "auto" and (not isinstance(limit, (float, int)) or not 0 < limit < float("inf")):
+        raise ValueError("Expected memory_limit_gib to be 'auto' or a positive GiB limit")
+    if not 0 <= cfg["allocator_reserve_gib"] < (float("inf") if limit == "auto" else limit):
+        raise ValueError("Invalid allocator reserve")
 
 
 class FVABridge(MaskBridge):

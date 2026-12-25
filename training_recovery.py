@@ -36,6 +36,21 @@ def config_signature(cfg):
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def matches_training_config(signature, cfg):
+    if signature == config_signature(cfg):
+        return True
+    if "fva" not in cfg:
+        return False
+    # Earlier FVA checkpoints used smaller VAE chunks and DISTS microbatches.
+    # Compare the old execution settings without changing the active configuration.
+    previous = dict(
+        cfg, vae_encoder_chunk_size=1, decoder_chunk_size=1, decoder_gpu_cache_tail=0,
+        decoder_max_gpu_cache_tail=0, decoder_retain_lowres_stages=0, decoder_prefetch_cache=False,
+        dists=dict(cfg["dists"], microbatch=1),
+    )
+    return signature == config_signature(previous)
+
+
 def training_state_path(checkpoint, rank):
     return checkpoint / f"trainer-rank-{rank:03d}.pt"
 
@@ -68,7 +83,7 @@ def load_training_state(checkpoint, optimizer, cfg, *, step, rank, world_size):
     if missing:
         raise FileNotFoundError(f"Missing trainer state for ranks {missing}: {checkpoint}")
     state = torch.load(path, map_location="cpu", weights_only=True)
-    matches = state["config_signature"] == config_signature(cfg)
+    matches = matches_training_config(state["config_signature"], cfg)
     legacy_path = checkpoint.parent / "fva_weights.json"
     if not matches and "fva" in cfg and legacy_path.is_file():
         # Verify the previous release's signature without applying its FVA weight.
@@ -77,7 +92,7 @@ def load_training_state(checkpoint, optimizer, cfg, *, step, rank, world_size):
             legacy = dict(cfg, fva_weight=old_weights[2], fva_ratio=0.1, curriculum=cfg["curriculum"].copy())
             for stage in ("stage1", "stage2"):
                 legacy["curriculum"][stage] = dict(cfg["curriculum"][stage], fva_ratio=0.1)
-            matches = state["config_signature"] == config_signature(legacy)
+            matches = matches_training_config(state["config_signature"], legacy)
     if (state["step"], state["world_size"]) != (step, world_size) or not matches:
         raise ValueError("Trainer checkpoint requires the original configuration and world size")
     optimizer.load_rank_state_dict(state.pop("optimizer"))

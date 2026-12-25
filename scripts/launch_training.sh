@@ -32,7 +32,6 @@ if not sys.argv[-1]:
 config["model_dir"] = str(wan_dir.resolve())
 config["dataset_dir"] = str(data_dir.resolve())
 config["validation"]["data_dir"] = str((data_dir / "validation").resolve())
-config["memory_limit_gib"] = min(config["memory_limit_gib"], 79.2)
 for stage in ("stage1", "stage2"):
     stage_config = config["curriculum"][stage]
     stage_config["output_dir"] = str((output_root / Path(stage_config["output_dir"]).name).resolve())
@@ -41,7 +40,8 @@ dists["vgg"] = str((model_root / "vgg16.pth").resolve())
 dists["weights"] = str((model_root / "dists.pt").resolve())
 runtime_config.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 print(f"Training config: {runtime_config}  Output: {output_root.resolve()}", flush=True)
-print(f"GPU memory limit: {config['memory_limit_gib']} GiB", flush=True)
+limit = config["memory_limit_gib"]
+print("GPU memory limit: full capacity per device" if limit == "auto" else f"GPU memory limit: {limit} GiB", flush=True)
 PY
 
 run_stage() {

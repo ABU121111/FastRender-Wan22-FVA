@@ -22,7 +22,7 @@ from torch.utils.data import DataLoader
 
 from bf16_adamw import BF16AdamW, clip_sharded_grad_norm_
 from gradient_ratios import GradientRatioProbe, sample_due
-from large_dit import GIB, check_memory_budget, configure_memory_budget, load_dit, save_dit
+from large_dit import check_memory_budget, configure_memory_budget, load_dit, save_dit
 from mask_bridge import MaskBridge, calibrate, validate_config
 from fva_bridge import FVABridge, validate_fva_config
 from proxy_types import PROXY_TYPES
@@ -162,8 +162,9 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
         raise ValueError(f"This configuration expects {ranks} ranks on one node")
     batch, accumulation, global_batch = configure_global_batch(cfg, ranks)
     device = accelerator.device
-    cfg["memory_limit_gib"] = min(cfg["memory_limit_gib"], torch.cuda.get_device_properties(device).total_memory / GIB)
-    configure_memory_budget(device, cfg["memory_limit_gib"], reserve_gib=cfg.get("allocator_reserve_gib", 0.0))
+    cfg["memory_limit_gib"] = configure_memory_budget(
+        device, cfg["memory_limit_gib"], reserve_gib=cfg.get("allocator_reserve_gib", 0.0)
+    )
     set_seed(cfg["seed"], device_specific=True)
     validation = cfg.get("validation")
     cases = load_validation_cases(validation, default_proxy_type=cfg.get("default_proxy_type"),
@@ -424,9 +425,9 @@ def main():
         if "fva" in cfg:
             if args.extra:
                 parser.error("FVA accepts only the first RGB frame")
-            limit = min(cfg["memory_limit_gib"], torch.cuda.get_device_properties(0).total_memory / GIB)
-            configure_memory_budget(torch.device("cuda"), limit,
-                                    reserve_gib=cfg["allocator_reserve_gib"])
+            cfg["memory_limit_gib"] = configure_memory_budget(
+                torch.device("cuda"), cfg["memory_limit_gib"], reserve_gib=cfg["allocator_reserve_gib"]
+            )
         model = (FVABridge if "fva" in cfg else MaskBridge)(cfg, torch.device("cuda")).eval()
         checkpoint = Path(args.checkpoint)
         use_ema = args.weights == "ema" or (args.weights == "auto" and (checkpoint / "ema" / ".metadata").is_file())

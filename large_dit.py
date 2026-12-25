@@ -69,31 +69,37 @@ class LargeBridge(ProxyBridge):
 
 def configure_memory_budget(device, limit_gib, *, reserve_gib=0.0):
     total = torch.cuda.get_device_properties(device).total_memory / GIB
-    # The caller can reserve part of the device for NCCL and CUDA contexts.
+    # Resolve on the rank's own CUDA device, including fractional GiB capacities.
+    limit_gib = total if limit_gib == "auto" else min(limit_gib, total)
     if not 0 <= reserve_gib < limit_gib <= total:
         raise ValueError(f"Invalid memory budget {limit_gib} GiB with {reserve_gib} GiB reserve for a {total:.2f} GiB GPU")
     torch.cuda.set_per_process_memory_fraction((limit_gib - reserve_gib) / total, device)
+    return limit_gib
 
 
 def check_memory_budget(device, limit_gib):
     free, total = torch.cuda.mem_get_info(device)
     reserved = torch.cuda.memory_reserved(device)
     outside_allocator = max(0, total - free - reserved)
+    peak_reserved = torch.cuda.max_memory_reserved(device)
+    estimated = peak_reserved + outside_allocator
+    # Compare each peak with that rank's budget before reducing across unequal GPUs.
+    over = estimated - int(limit_gib * GIB)
     measurements = torch.tensor([
-        torch.cuda.max_memory_allocated(device),
-        torch.cuda.max_memory_reserved(device),
-        torch.cuda.max_memory_reserved(device) + outside_allocator,
+        torch.cuda.max_memory_allocated(device), peak_reserved, estimated, over,
+        max(0, over) if limit_gib < total / GIB else 0,
     ], device=device, dtype=torch.int64)
     dist.all_reduce(measurements, op=dist.ReduceOp.MAX)
-    allocated, max_reserved, estimated_device_used = (value / GIB for value in measurements.tolist())
-    if limit_gib < total / GIB and estimated_device_used > limit_gib:
-        raise torch.OutOfMemoryError(
-            f"Estimated per-GPU device use {estimated_device_used:.2f} GiB exceeded {limit_gib:.2f} GiB"
-        )
+    allocated, max_reserved, estimated_device_used, worst_over, excess = (
+        value / GIB for value in measurements.tolist()
+    )
+    if excess > 0:
+        raise torch.OutOfMemoryError(f"Estimated device use exceeded a configured limit by {excess:.2f} GiB")
     return {
         "gpu_peak_allocated_gib": allocated,
         "gpu_peak_reserved_gib": max_reserved,
         "gpu_estimated_peak_device_gib": estimated_device_used,
+        "gpu_min_headroom_gib": -worst_over,
     }
 
 

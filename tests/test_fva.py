@@ -15,10 +15,11 @@ from bf16_adamw import BF16AdamW
 from forward_precision import configure_wan_bf16
 from fva import alignment_loss, change_statistics, sample_indices, teacher_input, token_weights
 from fva_bridge import FVABridge
+from large_dit import GIB, check_memory_budget, configure_memory_budget
 from mask_bridge import calibrate
-from training_recovery import config_signature, load_training_state, training_state_path
+from training_recovery import config_signature, load_training_state, matches_training_config, training_state_path
 from solar_pairs import segment_ranges
-from train_large import DEFAULT_CONFIG, load_large_config
+from train_large import DEFAULT_CONFIG, LEGACY_CONFIG, load_large_config
 
 
 class FVATests(TestCase):
@@ -28,14 +29,62 @@ class FVATests(TestCase):
                          ((0, 32), (32, 63), (63, 95), (95, 126), (126, 158)))
         self.assertEqual((short["frames"], full["frames"]), (33, 161))
         self.assertEqual(Path(full["init_dit"]), Path(short["output_dir"]) / "last")
+        mask = load_large_config(LEGACY_CONFIG, "stage2")
         for cfg, size in ((short, 48000), (full, 20997)):
             self.assertEqual(cfg["max_steps"], ((size + 15) // 16) * cfg["epochs"])
             self.assertEqual(cfg["fva"]["layers"], [8, 16, 24])
             self.assertEqual(cfg["latent_weight"], 1)
             self.assertEqual(cfg["fva_weight"], 0.2)
             self.assertNotIn("fva_ratio", cfg)
-            self.assertEqual(cfg["memory_limit_gib"], 79.2)
+            for name in ("vae_encoder_chunk_size", "decoder_chunk_size", "decoder_gpu_cache_tail",
+                         "decoder_max_gpu_cache_tail", "decoder_retain_lowres_stages", "decoder_prefetch_cache"):
+                self.assertEqual(cfg[name], mask[name], name)
+            self.assertEqual(cfg["dists"]["microbatch"], mask["dists"]["microbatch"])
+            self.assertEqual(cfg["fva"]["stride"], 16)
+            self.assertTrue(cfg["checkpoint_endpoint"])
+            self.assertEqual(cfg["memory_limit_gib"], "auto")
             self.assertEqual(cfg["allocator_reserve_gib"], 0)
+
+    def test_auto_memory_uses_entire_current_device(self):
+        cfg = load_large_config(DEFAULT_CONFIG)
+        with patch("torch.cuda.get_device_properties") as props, \
+                patch("torch.cuda.set_per_process_memory_fraction") as fraction:
+            for rank, capacity in enumerate((23.5, 79.1875, 94, 141)):
+                device = torch.device("cuda", rank)
+                props.return_value.total_memory = int(capacity * GIB)
+                limit = configure_memory_budget(device, cfg["memory_limit_gib"],
+                                                reserve_gib=cfg["allocator_reserve_gib"])
+                props.assert_called_with(device)
+                fraction.assert_called_with(1.0, device)
+                self.assertEqual(limit, capacity)
+            self.assertEqual(configure_memory_budget(device, 80), 80)
+            fraction.assert_called_with(80 / capacity, device)
+
+    def test_cache_headroom_uses_per_rank_capacity(self):
+        # Local card peaks at 23 of 24 GiB, peer peaks at 85 of 96 GiB.
+        def reduce(values, op):
+            peer = torch.tensor([84, 85, 85, -11, 0]) * GIB
+            values.copy_(torch.maximum(values, peer))
+
+        with patch("torch.cuda.mem_get_info", return_value=(GIB, 24 * GIB)), \
+                patch("torch.cuda.memory_reserved", return_value=23 * GIB), \
+                patch("torch.cuda.max_memory_reserved", return_value=23 * GIB), \
+                patch("torch.cuda.max_memory_allocated", return_value=22 * GIB), \
+                patch("torch.distributed.all_reduce", side_effect=reduce):
+            metrics = check_memory_budget("cpu", 24)
+            self.assertEqual(metrics["gpu_min_headroom_gib"], 1)
+            self.assertEqual(metrics["gpu_estimated_peak_device_gib"], 85)
+            with self.assertRaises(torch.OutOfMemoryError):
+                check_memory_budget("cpu", 21)
+
+    def test_resume_accepts_previous_memory_settings_only(self):
+        cfg = load_large_config(DEFAULT_CONFIG, "stage2")
+        previous = dict(cfg, vae_encoder_chunk_size=1, decoder_chunk_size=1, decoder_gpu_cache_tail=0,
+                        decoder_max_gpu_cache_tail=0, decoder_retain_lowres_stages=0,
+                        decoder_prefetch_cache=False, dists=dict(cfg["dists"], microbatch=1))
+        signature = config_signature(previous)
+        self.assertTrue(matches_training_config(signature, cfg))
+        self.assertFalse(matches_training_config(signature, dict(cfg, fva_weight=.4)))
 
     def test_resume_uses_fixed_weight_even_with_legacy_calibration(self):
         cfg = load_large_config(DEFAULT_CONFIG, "stage1")

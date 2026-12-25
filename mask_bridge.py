@@ -85,7 +85,7 @@ class MaskBridge(LargeBridge):
         return decode_gpu_for_loss(
             self.pipe.vae, z, self.pipe.device, replay_cache=False, gpu_cache_tail=self.cache_tail, stats=self.decoder_stats,
             chunk_size=cfg["decoder_chunk_size"], retain_lowres_stages=cfg["decoder_retain_lowres_stages"],
-            prefetch_cache=cfg["decoder_prefetch_cache"], return_middle=bottle,
+            prefetch_cache=cfg["decoder_prefetch_cache"] and z.is_cuda, return_middle=bottle,
         )
 
     def tune_cache(self, memory):
@@ -94,7 +94,7 @@ class MaskBridge(LargeBridge):
         size = self.decoder_stats.get("cache_group_bytes", 0)
         if not size or self.cache_tail is None or self.cache_tail >= self.cfg["decoder_max_gpu_cache_tail"]:
             return
-        headroom = self.cfg["memory_limit_gib"] - memory["gpu_estimated_peak_device_gib"]
+        headroom = memory["gpu_min_headroom_gib"]
         if headroom * (1024**3) >= size:
             self.cache_tail += 1
 

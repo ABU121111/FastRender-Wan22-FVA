@@ -28,7 +28,7 @@ bash scripts/launch_training.sh
 
 默认 8 卡，全局批量 16。训练按顺序运行两个阶段，自动从各自最新检查点恢复。单独启动可在命令后加 `stage1` 或 `stage2`。默认输出在 `output/FVA`，与旧版分开。可设置 `BM_ROOT`、`PYTHON`、`MODEL_ROOT`、`WAN_MODEL_DIR`、`DATASET_DIR`、`OUTPUT_ROOT` 和 `NPROC_PER_NODE`。使用项目相对路径时可直接通过 `bash scripts/train_maskdists.sh train stage1` 与 `bash scripts/train_maskdists.sh train stage2` 启动，脚本名沿用旧版。
 
-显存预算每卡 **79.2 GiB**，沿用 MaskDISTS 的 0 GiB 额外预留。检查校准、训练和验证阶段的设备峰值估算。实际峰值需在训练机测量。下方旧版测速数据只适用于旧掩码模型。
+FVA 的 `memory_limit_gib` 默认为 `"auto"`，训练和推理按每张卡的 CUDA 可见总显存设置上限，额外预留 0 GiB。VAE 编解码块大小和 DISTS 微批均恢复为 2，启用解码缓存预取，GPU 缓存从 2 组起步，最多 6 组。上限随设备容量变化，分辨率和批量保持原配置，显存不足仍可能 OOM。下方旧版测速数据只适用于旧掩码模型。
 
 ### 单步推理
 

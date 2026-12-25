@@ -57,24 +57,24 @@
       "segments_per_video": 1
     }
   },
-  "memory_limit_gib": 79.2,
+  "memory_limit_gib": "auto",
   "allocator_reserve_gib": 0,
   "inference_steps": 1,
   "frames": 161,
   "epochs": 2,
   "loss_micro_batch_size": 1,
-  "vae_encoder_chunk_size": 1,
-  "decoder_chunk_size": 1,
-  "decoder_gpu_cache_tail": 0,
-  "decoder_retain_lowres_stages": 0,
-  "decoder_prefetch_cache": false,
+  "vae_encoder_chunk_size": 2,
+  "decoder_chunk_size": 2,
+  "decoder_gpu_cache_tail": 2,
+  "decoder_retain_lowres_stages": 1,
+  "decoder_prefetch_cache": true,
   "checkpoint_endpoint": true,
   "dit_retained_tail_blocks": 0,
-  "decoder_max_gpu_cache_tail": 0,
+  "decoder_max_gpu_cache_tail": 6,
   "dists": {
     "vgg": "models/vgg16.pth",
     "weights": "models/dists.pt",
-    "microbatch": 1,
+    "microbatch": 2,
     "scale_schedule": [
       1
     ],

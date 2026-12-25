@@ -109,5 +109,5 @@ class DecoderTests(TestCase):
         model=SimpleNamespace(cache_tail=2,decoder_stats={"cache_group_bytes":4*1024**3},
                               cfg={"memory_limit_gib":80,"decoder_max_gpu_cache_tail":3})
         for measured,expected in ((78,2),(76,3),(62,3)):
-            MaskBridge.tune_cache(model,{"gpu_estimated_peak_device_gib":measured})
+            MaskBridge.tune_cache(model,{"gpu_min_headroom_gib":80-measured})
             self.assertEqual(model.cache_tail,expected)
