@@ -65,7 +65,7 @@
       }
     }
   },
-  "memory_limit_gib": 80,
+  "memory_limit_gib": 79.2,
   "allocator_reserve_gib": 0,
   "inference_steps": 1,
   "frames": 161,

@@ -13,7 +13,7 @@ from bf16_adamw import BF16AdamW
 from mask_bridge import MaskBridge
 from video_dists import FrozenDISTS
 from forward_precision import configure_wan_bf16
-from train_large import load_large_config, DEFAULT_CONFIG
+from train_large import load_large_config, LEGACY_CONFIG
 from train_bridge import setup_data
 from mask_conditions import sample_frames
 
@@ -24,6 +24,7 @@ class SmallBridge(MaskBridge):
         nn.Module.__init__(self)
         self.use_text_conditioning = False
         self.stage2 = cfg['stage'] == 'stage2'
+        self.use_visual = self.stage2
         self.epoch = self.update = 0
         self.cfg = cfg
         self.cache_tail = None
@@ -48,7 +49,7 @@ class SmallBridge(MaskBridge):
 def run(path):
     for stage in ('stage1','stage2'):
         torch.manual_seed(23)
-        cfg = load_large_config(DEFAULT_CONFIG, stage)
+        cfg = load_large_config(LEGACY_CONFIG, stage)
         cfg.update(width=64, height=32, require_native_size=False,
                    selected_shards="configs/magpie_preflight_shards.json",expected_pairs=170,
                    decoder_gpu_cache_tail=None,decoder_prefetch_cache=False)

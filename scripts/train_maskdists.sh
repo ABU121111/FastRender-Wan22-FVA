@@ -3,7 +3,7 @@ set -euo pipefail
 project_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$project_root"
 python_bin="${PYTHON:-.venv/bin/python}"
-config="${CONFIG:-configs/train_maskdists.json}"
+config="${CONFIG:-configs/train_fva.json}"
 mode="${1:-train}"
 stage="${2:-stage1}"
 if (( $# > 0 )); then shift; fi

@@ -13,13 +13,13 @@ from torch.utils.data import BatchSampler
 from bf16_adamw import BF16AdamW
 from mask_bridge import MaskBridge, validate_config
 from step_metrics import collect_step_metrics
-from train_large import DEFAULT_CONFIG, load_large_config, validate
+from train_large import LEGACY_CONFIG, load_large_config, validate
 from training_microbatch import EpochPaddedSampler, backward_training_batch, configure_global_batch
 
 
 class MaskTrainingTests(unittest.TestCase):
     def test_default_config(self):
-        a,b = [load_large_config(DEFAULT_CONFIG, s) for s in ("stage1","stage2")]
+        a,b = [load_large_config(LEGACY_CONFIG, s) for s in ("stage1","stage2")]
         for cfg in (a,b):
             self.assertEqual((cfg["frames"],cfg["source_frames"],cfg["epochs"]),(161,158,2))
             self.assertEqual(configure_global_batch(cfg,8),(1,2,16))
@@ -30,7 +30,7 @@ class MaskTrainingTests(unittest.TestCase):
     def test_stage_two_latent_weight_and_gradient_ratios(self):
         from gradient_ratios import endpoint_ratios
         from training_recovery import config_signature
-        for path in (DEFAULT_CONFIG, "configs/train_maskdists_equal.json"):
+        for path in (LEGACY_CONFIG, "configs/train_maskdists_equal.json"):
             first = load_large_config(path, "stage1")
             self.assertEqual(first.get("latent_weight", 1.), 1.)
             legacy = copy.deepcopy(first)
@@ -61,7 +61,7 @@ class MaskTrainingTests(unittest.TestCase):
             self.assertAlmostEqual(ratios["grad_ratio_dists"], .3)
 
     def test_equal_config_only_changes_stage_two_ratios_and_destination(self):
-        baseline = json.loads(Path(DEFAULT_CONFIG).read_text())
+        baseline = json.loads(Path(LEGACY_CONFIG).read_text())
         alternate = "configs/train_maskdists_equal.json"
         equal = json.loads(Path(alternate).read_text())
         stage = baseline["curriculum"]["stage2"]
@@ -69,13 +69,13 @@ class MaskTrainingTests(unittest.TestCase):
         stage["dists"].update(decoder_ratio=1.0, dists_ratio=1.0)
         self.assertEqual(baseline, equal)
         cfg = load_large_config(alternate, "stage2")
-        self.assertEqual(cfg["init_dit"], load_large_config(DEFAULT_CONFIG, "stage2")["init_dit"])
+        self.assertEqual(cfg["init_dit"], load_large_config(LEGACY_CONFIG, "stage2")["init_dit"])
         self.assertEqual(configure_global_batch(cfg, 8), (1, 2, 16))
 
     def test_native_validation_uses_aligned_render_if_png_has_other_size(self):
         from PIL import Image
         from validation import validation_reference_path
-        cfg = load_large_config(DEFAULT_CONFIG, "stage2")
+        cfg = load_large_config(LEGACY_CONFIG, "stage2")
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
             case = ("magpie/sample", folder, None, "graybox")
@@ -89,7 +89,7 @@ class MaskTrainingTests(unittest.TestCase):
     def test_calibration_report_and_resume(self):
         from mask_bridge import calibrate
         from unittest.mock import Mock
-        cfg = load_large_config(DEFAULT_CONFIG, "stage2")
+        cfg = load_large_config(LEGACY_CONFIG, "stage2")
         rows = torch.tensor([[.0002042286651, .0001464477828, .0022691916674]] * 8)
         rows[-1, 1] *= 8  # outlier does not dominate the median
         model = Mock()
@@ -129,7 +129,7 @@ class MaskTrainingTests(unittest.TestCase):
             self.assertEqual(sorted(epoch[:count]), list(range(count)))
             self.assertTrue(all(index >= count for index in epoch[count:]))
         for ranks in (4, 8):
-            config = load_large_config(DEFAULT_CONFIG, "stage2")
+            config = load_large_config(LEGACY_CONFIG, "stage2")
             batch, accumulation, global_batch = configure_global_batch(config, ranks)
             self.assertEqual((batch, accumulation, global_batch), (1, 16 // ranks, 16))
             batches = BatchSampler(sampler, batch, drop_last=False)
@@ -220,7 +220,7 @@ class MaskTrainingTests(unittest.TestCase):
         self.assertEqual((metrics["samples"], metrics["frames"], metrics["bridge_loss"]), (2, 316, 2.))
 
     def test_validation_scores_full_only(self):
-        config = load_large_config(DEFAULT_CONFIG)
+        config = load_large_config(LEGACY_CONFIG)
         model = SimpleNamespace(
             pipe=SimpleNamespace(device=torch.device("cpu")),
             train=lambda: None, eval=lambda: None, eval_conditioning_encoders=lambda: None,

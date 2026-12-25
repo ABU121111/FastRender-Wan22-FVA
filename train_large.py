@@ -1,4 +1,4 @@
-"""Train and render the two-stage FastRender Wan2.2 model with frame masks and DISTS."""
+"""Train and render the two-stage FastRender Wan2.2 model with FVA or legacy MaskDISTS."""
 
 import argparse
 from contextlib import nullcontext
@@ -24,6 +24,7 @@ from bf16_adamw import BF16AdamW, clip_sharded_grad_norm_
 from gradient_ratios import GradientRatioProbe, sample_due
 from large_dit import GIB, check_memory_budget, configure_memory_budget, load_dit, save_dit
 from mask_bridge import MaskBridge, calibrate, validate_config
+from fva_bridge import FVABridge, calibrate_fva, validate_fva_config
 from proxy_types import PROXY_TYPES
 from solar_pairs import read_clip, read_ref
 from step_metrics import StepLogger, collect_step_metrics
@@ -35,15 +36,16 @@ from training_recovery import (
 from train_bridge import collate_pairs, load_config, setup_data, validate_video_shape
 from validation import load_validation_cases, render_validation_case, validation_video_record
 
-DEFAULT_CONFIG = "configs/train_maskdists.json"
+DEFAULT_CONFIG = "configs/train_fva.json"
+LEGACY_CONFIG = "configs/train_maskdists.json"
 
 
 def load_large_config(path, stage=None):
     cfg = load_config(path, stage)
     if cfg.get("stage") == "stage2":
-        cfg["init_dit"] = (Path(cfg["curriculum"]["stage1"]["output_dir"]) / "last").as_posix()
+        cfg["init_dit"] = str(Path(cfg["curriculum"]["stage1"]["output_dir"]) / "last")
     validate_video_shape(cfg)
-    validate_config(cfg)
+    (validate_fva_config if "fva" in cfg else validate_config)(cfg)
     validate_training_options(cfg)
     return cfg
 
@@ -161,7 +163,7 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
     batch, accumulation, global_batch = configure_global_batch(cfg, ranks)
     device = accelerator.device
     cfg["memory_limit_gib"] = min(cfg["memory_limit_gib"], torch.cuda.get_device_properties(device).total_memory / GIB)
-    configure_memory_budget(device, cfg["memory_limit_gib"], reserve_gib=cfg.get("allocator_reserve_gib", 3.0))
+    configure_memory_budget(device, cfg["memory_limit_gib"], reserve_gib=cfg.get("allocator_reserve_gib", 0.0))
     set_seed(cfg["seed"], device_specific=True)
     validation = cfg.get("validation")
     cases = load_validation_cases(validation, default_proxy_type=cfg.get("default_proxy_type"),
@@ -183,17 +185,26 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
         generator=torch.Generator().manual_seed(cfg["seed"]),
     ))
     mesh = init_device_mesh("cuda", (accelerator.num_processes,))
-    model = MaskBridge(cfg, device, mesh=mesh)
-    if cfg.get("init_dit") and (not probe_steps or (Path(cfg["init_dit"]) / ".metadata").is_file()):
-        load_dit(model, cfg["init_dit"])
-        accelerator.print(f"Loaded {cfg['init_dit']} (including ref_embed)")
-    if model.stage2:
-        calibrate(model, data, cfg, out, probe_steps)
+    fva = "fva" in cfg
+    model = (FVABridge if fva else MaskBridge)(cfg, device, mesh=mesh)
     parameters = [p for p in model.denoiser.parameters() if p.requires_grad]
     optimizer = BF16AdamW(
         parameters, lr=cfg["learning_rate"], weight_decay=cfg["weight_decay"],
         ema_decay=cfg.get("ema_decay", 0.995),
     )
+    if fva:
+        model.optimizer = optimizer
+    if cfg.get("init_dit") and (not probe_steps or (Path(cfg["init_dit"]) / ".metadata").is_file()):
+        if fva and model.stage2 and not cfg.get("resume_step"):
+            load_dit(model, Path(cfg["init_dit"]) / "ema")
+            optimizer.initialize_ema()
+        load_dit(model, cfg["init_dit"])
+        accelerator.print(f"Loaded {cfg['init_dit']}")
+    if fva:
+        calibrate_fva(model, data, cfg, out, probe_steps)
+        check_memory_budget(device, cfg["memory_limit_gib"])
+    elif model.stage2:
+        calibrate(model, data, cfg, out, probe_steps)
     if probe_steps and cfg.get("preflight_reserve_optimizer_state", False):
         optimizer.reserve_state_for_preflight()
     model.train()
@@ -221,6 +232,8 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
             checkpoint, optimizer, cfg, step=step,
             rank=accelerator.process_index, world_size=accelerator.num_processes,
         )
+        if fva and recovered is None:
+            raise RuntimeError("FVA resume requires trainer shards including EMA and optimizer moments")
         dist.barrier()
         if accelerator.is_main_process:
             if (out / "last").resolve() != checkpoint.resolve():
@@ -279,13 +292,6 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
                 group["lr"] = learning_rate
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
-            memory = check_memory_budget(device, cfg["memory_limit_gib"])
-            memory["decoder_gpu_cache_tail"] = model.cache_tail
-            if ranks == 8 and 2 <= step - cfg.get("resume_step", 0) <= 6:
-                model.tune_cache(memory)
-            now = time.monotonic()
-            elapsed = now - started_at
-            step_time = max(now - step_started_at, 1e-9)
             if model.ratio_probe is not None:
                 probe, model.ratio_probe = model.ratio_probe, None
                 ratios = probe.finish(model)
@@ -293,6 +299,14 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
                 if ratios:
                     detail = " ".join(f"{name}={value:.6g}" for name, value in ratios.items())
                     print(f"step={step} endpoint gradients (rank 0, one clip) {detail}", flush=True)
+            # Include rank-zero diagnostics in the per-device high-water mark.
+            memory = check_memory_budget(device, cfg["memory_limit_gib"])
+            memory["decoder_gpu_cache_tail"] = model.cache_tail
+            if ranks == 8 and 2 <= step - cfg.get("resume_step", 0) <= 6:
+                model.tune_cache(memory)
+            now = time.monotonic()
+            elapsed = now - started_at
+            step_time = max(now - step_started_at, 1e-9)
             if logger is not None:
                 logger.record({
                     **metrics, **memory, "step": step, "epoch": epoch + 1,
@@ -324,7 +338,7 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
         raise RuntimeError(f"Stage ended at step {step}, expected {limit}")
     if probe_steps:
         if cfg.get("_save_probe"):
-            save_dit(model, cfg["_save_probe"])
+            save_dit(model, cfg["_save_probe"], optimizer=optimizer if fva else None)
         with optimizer.ema_parameters() if cases else nullcontext():
             val_memory = validate(model, cfg, cases)
         if accelerator.is_main_process:
@@ -383,6 +397,8 @@ def main():
             raise FileNotFoundError(f"Stage two needs the stage1 DiT: {cfg['init_dit']}")
         train(cfg)
     elif args.mode == "preflight":
+        if "fva" in cfg and args.refs:
+            parser.error("FVA training uses only the clip first frame")
         if not 1 <= args.steps <= cfg["max_steps"]:
             parser.error("--steps must be between 1 and this stage's max_steps")
         cfg.update(validation=None, global_batch_size=int(os.environ.get("WORLD_SIZE","1")),
@@ -405,7 +421,13 @@ def main():
             proxy_type=proxy_type, require_native_size=native,
         )
         reference = read_ref(args.reference, size, require_native_size=native)
-        model = MaskBridge(cfg, torch.device("cuda")).eval()
+        if "fva" in cfg:
+            if args.extra:
+                parser.error("FVA accepts only the first RGB frame")
+            limit = min(cfg["memory_limit_gib"], torch.cuda.get_device_properties(0).total_memory / GIB)
+            configure_memory_budget(torch.device("cuda"), limit,
+                                    reserve_gib=cfg["allocator_reserve_gib"])
+        model = (FVABridge if "fva" in cfg else MaskBridge)(cfg, torch.device("cuda")).eval()
         checkpoint = Path(args.checkpoint)
         use_ema = args.weights == "ema" or (args.weights == "auto" and (checkpoint / "ema" / ".metadata").is_file())
         load_dit(model, checkpoint / "ema" if use_ema else checkpoint)

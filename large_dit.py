@@ -25,11 +25,11 @@ class WanDenoiser(nn.Module):
         self.dit = dit
         self.model_fn = model_fn
 
-    def forward(self, inputs, timestep, context, slots=None):
+    def forward(self, inputs, timestep, context, slots=None, **kwargs):
         return self.model_fn(
             dit=self.dit, latents=inputs, timestep=timestep, context=context,
             **({"slots": slots} if slots is not None else {}),
-            fuse_vae_embedding_in_latents=True, use_gradient_checkpointing=False,
+            fuse_vae_embedding_in_latents=True, use_gradient_checkpointing=False, **kwargs,
         )
 
 
@@ -56,6 +56,8 @@ class LargeBridge(ProxyBridge):
                 if index < checkpointed:
                     block = checkpoint_wrapper(block)
                 dit.blocks[index] = fully_shard(block, **shard_options)
+            for key, head in getattr(dit, "fva_heads", {}).items():
+                dit.fva_heads[key] = fully_shard(checkpoint_wrapper(head), **shard_options)
             fully_shard(self.denoiser, **shard_options)
 
     def make_denoiser(self, dit):
@@ -65,7 +67,7 @@ class LargeBridge(ProxyBridge):
         return self.denoiser(inputs, timestep, context)
 
 
-def configure_memory_budget(device, limit_gib, *, reserve_gib=3.0):
+def configure_memory_budget(device, limit_gib, *, reserve_gib=0.0):
     total = torch.cuda.get_device_properties(device).total_memory / GIB
     # The caller can reserve part of the device for NCCL and CUDA contexts.
     if not 0 <= reserve_gib < limit_gib <= total:

@@ -36,8 +36,10 @@ def pixel_l1(x, y, unknown):
 
 
 class MaskBridge(LargeBridge):
+    check_config = staticmethod(validate_config)
+
     def __init__(self, cfg, device, *, mesh=None):
-        validate_config(cfg)
+        self.check_config(cfg)
         self.stage2 = cfg["stage"] == "stage2"
         self.epoch = self.update = 0
         self.cfg = cfg
@@ -45,7 +47,8 @@ class MaskBridge(LargeBridge):
         self.cache_tail = cfg["decoder_gpu_cache_tail"]
         super().__init__(cfg, device, mesh=mesh)
         self.perceptual = None
-        if self.stage2 and mesh is not None:
+        self.use_visual = self.stage2 or "fva" in cfg
+        if self.use_visual and mesh is not None:
             from video_dists import FrozenDISTS
             self.perceptual = FrozenDISTS(cfg["dists"], device)
 
@@ -99,7 +102,7 @@ class MaskBridge(LargeBridge):
         unknown, weights = supervision(len(target), self.model_frames, known, z.device)
         truth = self.encode_batch([target], model_frames=self.model_frames)
         latent = masked_mse(z, truth, weights)
-        if self.stage2:
+        if self.use_visual:
             return self.visual_losses(z, target, truth, unknown, weights, latent)
         x = self.decode(z)[:, :, :len(target)]
         y = preprocess_rgb_video(target, z.device, z.dtype)
@@ -133,17 +136,22 @@ class MaskBridge(LargeBridge):
     @torch.no_grad()
     def score_validation(self, proxy, reference, target, case_id, seed):
         z = self.predict(proxy, {0: reference})
-        truth = self.encode_batch([target], model_frames=self.model_frames)
-        active, weights = supervision(len(target), self.model_frames, (0,), z.device)
+        padded = 4 * (z.shape[2] - 1) + 1
+        truth = self.encode_batch([target], model_frames=padded)
+        active, weights = supervision(len(target), padded, (0,), z.device)
         x = self.pipe.vae.decode(z, device=z.device, tiled=False)[:, :, :len(proxy)]
         y = preprocess_rgb_video(target, z.device, z.dtype)
         metrics = dict(latent_loss=masked_mse(z, truth, weights).item(), rgb_l1=pixel_l1(x,y,active).item())
+        if "fva" in self.cfg:
+            from fva import change_statistics
+            anchor = preprocess_rgb_video([reference], z.device, z.dtype)
+            metrics["change_rgb_l1"] = change_statistics(x, y, anchor)[1].item()
         if self.perceptual is not None:
             self.validation_metrics(metrics, z, truth, weights, x, y, active)
         return replace_known(self.pipe.vae_output_to_video(x), {0: reference}), metrics
 
 
-    def visual_terms(self, z, target, truth, unknown, weights):
+    def visual_terms(self, z, target, truth, unknown, weights, *, anchor_rgb=None):
         from gpu_vae_recompute import decoder_middle
         from video_dists import video_dists
         cfg, opts = self.cfg, self.cfg["dists"]
@@ -155,10 +163,16 @@ class MaskBridge(LargeBridge):
         rgb = checkpoint(pixel_l1, x, y, unknown, use_reentrant=False, preserve_rng_state=False)
         scales = opts["scale_schedule"]
         perceptual, parts = video_dists(x, y, unknown, self.perceptual, scales[self.update % len(scales)])
+        if anchor_rgb is not None:
+            from fva import change_statistics
+            return rgb, bottle, perceptual, parts, change_statistics(x, y, anchor_rgb)
         return rgb, bottle, perceptual, parts
 
     def visual_losses(self, z, target, truth, unknown, weights, latent):
         rgb, bottle, perceptual, parts = self.visual_terms(z, target, truth, unknown, weights)
+        return MaskBridge.combine_visual(self, latent, rgb, bottle, perceptual, parts)
+
+    def combine_visual(self, latent, rgb, bottle, perceptual, parts):
         lb, ld = self.cfg["visual_weights"]
         latent_weighted = self.cfg.get("latent_weight", 1.0) * latent
         loss = latent_weighted + rgb + lb * bottle + ld * perceptual

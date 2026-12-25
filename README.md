@@ -1,4 +1,48 @@
-# FastRender-Wan22-MaskDISTS
+# FastRender Wan2.2 · Hidden-state FVA
+
+默认训练使用 [train_fva.json](configs/train_fva.json)。两个阶段都只用每段首帧和完整白模做单步渲染，从第 1 步开始对齐第 **8、16、24** 个 DiT block 输出的 hidden state。训练目标和验证数据流见 [FVA 实现说明](docs/fva.md)。
+
+| 配置 | Stage 1 | Stage 2 |
+| --- | --- | --- |
+| 训练数据 | 9,600 条各切 5 段，每段用自己的首帧 | 其余 20,997 条整片 |
+| 有效帧 → 补齐 | 31 或 32 → 33 | 158 → 161 |
+| 轮数和更新数 | 1 轮，共 3,000 步 | 2 轮，共 2,626 步 |
+| 学习率 | 前 50 步预热至 2e-5 | 1e-5 |
+| 损失 | Latent MSE、RGB L1、Decoder、DISTS、FVA | 同左 |
+
+### 正式训练
+
+在原来的 `bmt/code` 下克隆本仓库，与 `FastRender-pcflow2` 并列。启动脚本自动将仓库上两级目录识别为 `BM_ROOT`。如果仓库放在其他位置，可设置 `export BM_ROOT=/path/to/bmt`。
+
+启动脚本沿用 MaskDISTS 的 Inspire 环境和模型目录。默认使用 `$BM_ROOT/code/FastRender-pcflow2/.venv/bin/python`、`$BM_ROOT/data/FastRender` 及 `$BM_ROOT/model` 下的 `Wan2.2-TI2V-5B/`、`vgg16.pth` 和 `dists.pt`。已有权重时只运行训练命令即可。启动训练不会下载权重。
+
+两个阶段的在线分支和 EMA 分支都固定首帧时间步为 0，后续时间步为 660。每条样本的混合比例 r 只影响 EMA 输入。
+
+```bash
+# 在 bmt/code 下首次使用
+git clone https://github.com/ABU121111/FastRender-Wan22-FVA.git
+cd FastRender-Wan22-FVA
+# 仅在缺少 VGG16 或 DISTS 权重时运行 bash scripts/download_models.sh
+bash scripts/launch_training.sh
+```
+
+默认 8 卡，全局批量 16。训练按顺序运行两个阶段，自动从各自最新检查点恢复。单独启动可在命令后加 `stage1` 或 `stage2`。默认输出在 `output/FVA`，与旧版分开。可设置 `BM_ROOT`、`PYTHON`、`MODEL_ROOT`、`WAN_MODEL_DIR`、`DATASET_DIR`、`OUTPUT_ROOT` 和 `NPROC_PER_NODE`。使用项目相对路径时可直接通过 `bash scripts/train_maskdists.sh train stage1` 与 `bash scripts/train_maskdists.sh train stage2` 启动，脚本名沿用旧版。
+
+显存预算每卡 **79.2 GiB**，沿用 MaskDISTS 的 0 GiB 额外预留。检查校准、训练和验证阶段的设备峰值估算。实际峰值需在训练机测量。下方旧版测速数据只适用于旧掩码模型。
+
+### 单步推理
+
+```bash
+.venv/bin/python train_large.py render --checkpoint output/FVA/stage2/last \
+  --proxy input/proxy.mp4 --reference input/first.png --output output/render.mp4
+```
+
+默认选择 EMA 权重。推理不创建投影头，只运行一次 DiT，不接受额外 RGB 帧。
+
+<details>
+<summary>旧掩码版说明、历史测速和显式配置启动方式</summary>
+
+## 旧版 FastRender-Wan22-MaskDISTS
 
 将一段白模代理视频和一个或多个已知 RGB 帧转换为完整渲染视频。基础模型为 **Wan2.2-TI2V-5B**。两个阶段都训练 1344×768、24 FPS、158 帧的整段视频。固定从代理起点 `p = 0` 出发，一次 DiT 前向完成预测。训练不依赖 DINO 或文本编码器。
 
@@ -22,6 +66,25 @@
 
 ## 从现有环境启动
 
+### Inspire 一键下载和训练
+
+已按现有 BMT 目录配置。默认复用 `bmt/code/FastRender-pcflow2/.venv/bin/python`、`bmt/model/Wan2.2-TI2V-5B` 和 `bmt/data/FastRender`。依赖清单与 CRD 仓库相同。
+
+在本仓库根目录执行以下命令。下载脚本将两个视觉权重写入 `bmt/model/vgg16.pth` 和 `bmt/model/dists.pt`，优先使用 `hf-mirror.com`，失败后尝试官方源，支持断点续传和 SHA-256 校验。VGG 镜像采用 timm 发布的原始 torchvision 参数，文件封装与官方 `.pth` 不同，加载时提取相同的 `features.*` 张量。
+
+```bash
+bash scripts/download_models.sh
+CONFIG=configs/train_maskdists.json bash scripts/launch_training.sh
+```
+
+启动脚本直接使用已有虚拟环境，依次运行 `stage1` 和 `stage2`，自动从各阶段最新检查点恢复。默认 8 卡、全局批量 16、每卡批量 1、梯度累积 2，分别训练 1,200 和 2,626 步。两套 JSON 配置及启动脚本生成的运行配置均设为 `memory_limit_gib=79.2`。下载与训练分别执行。
+
+每阶段仅保留最新检查点，默认输出到 `output/MaskDISTS/stage1` 和 `output/MaskDISTS/stage2`，验证视频按步骤全部保留。仅启动指定阶段可用 `bash scripts/launch_training.sh stage1` 或 `bash scripts/launch_training.sh stage2`。第二阶段需要本项目第一阶段的检查点。
+
+可用 `BM_ROOT` 覆盖 BMT 根目录，`PYTHON`、`MODEL_ROOT`、`WAN_MODEL_DIR`、`DATASET_DIR`、`OUTPUT_ROOT` 和 `NPROC_PER_NODE` 可分别覆盖默认路径或卡数。下载脚本也支持 `--output /path/to/model`，训练时相应设置 `MODEL_ROOT`。等强配置使用 `CONFIG=configs/train_maskdists_equal.json bash scripts/launch_training.sh`，第二阶段输出到 `stage2_equal`。
+
+### 上游启动方式
+
 ```bash
 git clone git@github.com:ShanwenTan/FastRender-Wan22-MaskDISTS.git
 cd FastRender-Wan22-MaskDISTS
@@ -32,6 +95,7 @@ cd FastRender-Wan22-MaskDISTS
 ### 默认八卡训练
 
 ```bash
+export CONFIG=configs/train_maskdists.json
 bash scripts/train_maskdists.sh train stage1 &&
 bash scripts/train_maskdists.sh train stage2
 ```
@@ -60,6 +124,7 @@ CONFIG=configs/train_maskdists_equal.json bash scripts/train_maskdists.sh train 
 在需要恢复的阶段运行对应命令。保持初始配置、进程数和输出目录一致。已有的第一阶段检查点可继续使用。若第二阶段已经按旧权重 1 训练，原进程不会自动切换。使用新权重时，从第一阶段 `last` 在空闲的新输出目录启动第二阶段。
 
 ```bash
+export CONFIG=configs/train_maskdists.json
 bash scripts/train_maskdists.sh train stage1 --resume
 bash scripts/train_maskdists.sh train stage2 --resume
 CONFIG=configs/train_maskdists_equal.json bash scripts/train_maskdists.sh train stage2 --resume
@@ -92,6 +157,7 @@ CONFIG=configs/train_maskdists_equal.json bash scripts/train_maskdists.sh train 
   export CUDA_VISIBLE_DEVICES=0 NPROC_PER_NODE=1
   mkdir -p logs
   probe_dir=$(mktemp -d logs/probe-XXXXXX)
+  export CONFIG=configs/train_maskdists.json
   bash scripts/train_maskdists.sh preflight stage1 --refs 0 6 37 157 --save-probe "$probe_dir/dit" &&
   bash scripts/train_maskdists.sh preflight stage2 --load-probe "$probe_dir/dit"
 )
@@ -115,7 +181,7 @@ CONFIG=configs/train_maskdists_equal.json bash scripts/train_maskdists.sh train 
 
 ```bash
 mkdir -p output
-.venv/bin/python train_large.py render \
+.venv/bin/python train_large.py --config configs/train_maskdists.json render \
   --checkpoint output/MaskDISTS/stage2/last \
   --proxy input/proxy.mp4 --reference input/first.png \
   --output output/render.mp4
@@ -139,3 +205,5 @@ CPU 小模型测试使用真实分片和视觉权重。`scripts/cpu_endpoint.py`
 | VAE 重算与 DISTS | [gpu_vae_recompute.py](gpu_vae_recompute.py) · [video_dists.py](video_dists.py) |
 | DiT、精度与优化器 | [wan_velocity.py](wan_velocity.py) · [large_dit.py](large_dit.py) · [forward_precision.py](forward_precision.py) · [bf16_adamw.py](bf16_adamw.py) |
 | 批量和指标 | [training_microbatch.py](training_microbatch.py) · [step_metrics.py](step_metrics.py) |
+
+</details>

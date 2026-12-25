@@ -1,0 +1,126 @@
+"""Regression checks for the production FVA path, without model downloads."""
+
+from pathlib import Path
+from unittest import TestCase
+
+import torch
+from torch import nn
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from diffsynth.models.wan_video_dit import WanModel
+
+from bf16_adamw import BF16AdamW
+from forward_precision import configure_wan_bf16
+from fva import alignment_loss, change_statistics, sample_indices, teacher_input, token_weights
+from fva_bridge import FVABridge
+from solar_pairs import segment_ranges
+from train_large import DEFAULT_CONFIG, load_large_config
+
+
+class FVATests(TestCase):
+    def test_curriculum(self):
+        short, full = (load_large_config(DEFAULT_CONFIG, s) for s in ("stage1", "stage2"))
+        self.assertEqual(segment_ranges(158, short["segments_per_video"]),
+                         ((0, 32), (32, 63), (63, 95), (95, 126), (126, 158)))
+        self.assertEqual((short["frames"], full["frames"]), (33, 161))
+        self.assertEqual(Path(full["init_dit"]), Path(short["output_dir"]) / "last")
+        for cfg, size in ((short, 48000), (full, 20997)):
+            self.assertEqual(cfg["max_steps"], ((size + 15) // 16) * cfg["epochs"])
+            self.assertEqual(cfg["fva"]["layers"], [8, 16, 24])
+            self.assertEqual(cfg["latent_weight"], 1)
+            self.assertEqual(cfg["memory_limit_gib"], 79.2)
+            self.assertEqual(cfg["allocator_reserve_gib"], 0)
+
+    def test_mixture_and_sampled_future(self):
+        proxy = torch.zeros(1, 48, 41, 48, 84)
+        anchor = proxy[:, :, :1] + 2
+        for ratio in (.5, .6, .75):
+            mixed, time = teacher_input(proxy, torch.ones_like(proxy), anchor, ratio)
+            torch.testing.assert_close(mixed[:, :, :1], anchor)
+            torch.testing.assert_close(mixed[:, :, 1:], proxy[:, :, 1:] + (1 - ratio))
+            self.assertEqual(time.item(), 660)
+        indices = sample_indices(proxy, 16)
+        self.assertEqual(indices.numel(), 2520)
+        self.assertEqual(torch.bincount(indices // 1008).tolist(), [0] + [63] * 40)
+
+    def test_change_weights_exclude_anchor_and_discount_tail(self):
+        y = torch.full((1, 3, 6, 32, 64), -1.)
+        y[:, :, 1:, :, 32:] = 1.
+        changes, error = change_statistics(torch.zeros_like(y), y, y[:, :, :1])
+        self.assertEqual(error.item(), 1)
+        weights = token_weights(torch.arange(2, 6), changes, torch.tensor([0., 1., .25]), 2)
+        self.assertEqual(weights.tolist(), [1., 3., .25, .75])
+        target = torch.randn(1, 4, 16, requires_grad=True)
+        pred = torch.randn_like(target, requires_grad=True)
+        loss = alignment_loss([pred], [target], weights)
+        torch.testing.assert_close(loss, alignment_loss([pred + 7], [target - 3], weights))
+        loss.backward()
+        self.assertIsNone(target.grad)
+        self.assertGreater(pred.grad.norm(), 0)
+
+    def test_seeded_teacher_and_exception_safe_swap(self):
+        p = nn.Parameter(torch.ones(7, dtype=torch.bfloat16))
+        opt = BF16AdamW([p], lr=0, weight_decay=0, ema_decay=.5, chunk_size=3)
+        opt.initialize_ema()
+        with torch.no_grad():
+            p.fill_(3)
+        with self.assertRaisesRegex(RuntimeError, "stop"):
+            with opt.ema_parameters(swap=True):
+                self.assertTrue((p == 1).all())
+                raise RuntimeError("stop")
+        self.assertTrue((p == 3).all())
+        p.grad = torch.zeros_like(p)
+        opt.step()
+        with opt.ema_parameters(swap=True):
+            self.assertTrue((p == 2).all())
+        self.assertTrue((p == 3).all())
+
+    def test_wan_teacher_early_exit_online_gradients_and_render_equivalence(self):
+        torch.manual_seed(42)
+        dit = WanModel(dim=24, in_dim=4, ffn_dim=48, out_dim=4, text_dim=8, freq_dim=8,
+                       eps=1e-6, patch_size=(1, 2, 2), num_heads=1, num_layers=25,
+                       has_image_input=False, seperated_timestep=True, require_vae_embedding=False,
+                       require_clip_embedding=False, fuse_vae_embedding_in_latents=True).bfloat16()
+        configure_wan_bf16(dit, compact_time=True)
+        bridge = FVABridge.__new__(FVABridge)
+        nn.Module.__init__(bridge)
+        bridge.cfg = load_large_config(DEFAULT_CONFIG)
+        bridge.cfg["fva"]["stride"] = 2
+        bridge.training_heads = True
+        bridge.bridge_start_time = .66
+        bridge.denoiser = bridge.make_denoiser(dit)
+        for i, block in enumerate(dit.blocks):
+            dit.blocks[i] = checkpoint_wrapper(block)
+        for key, head in dit.fva_heads.items():
+            dit.fva_heads[key] = checkpoint_wrapper(head)
+        bridge.optimizer = BF16AdamW(dit.parameters(), lr=1e-5, weight_decay=0, ema_decay=.995)
+        proxy = torch.randn(1, 4, 3, 4, 4, dtype=torch.bfloat16)
+        truth = torch.randn_like(proxy)
+        anchor = truth[:, :, :1]
+        context = proxy.new_zeros(1, 1, 8)
+        bridge.training_latents = lambda pairs: (proxy, truth, anchor, context)
+        captured = []
+        hooks = [dit.blocks[i-1].register_forward_hook(
+            lambda module, args, output: captured.append(output.detach())) for i in (8, 16, 24)]
+        calls = []
+        handle = dit.blocks[-1].register_forward_hook(lambda *args: calls.append(1))
+        inputs, _, targets, _ = bridge.prepare_alignment({})
+        self.assertEqual(calls, [])
+        self.assertEqual(len(targets), 3)
+        self.assertFalse(hasattr(dit, "ref_embed"))
+        self.assertEqual(tuple(dit.fva_heads.keys()), ("8", "16", "24"))
+        for hook in hooks:
+            hook.remove()
+        for target, hidden in zip(targets, captured, strict=True):
+            self.assertEqual(target.shape, (1, 4, 24))
+            torch.testing.assert_close(target, hidden.index_select(1, inputs[-1]), rtol=0, atol=0)
+        self.assertFalse(any(t.requires_grad for t in targets))
+        z, predictions = bridge.online(inputs)
+        self.assertEqual(calls, [1])
+        handle.remove()
+        with torch.no_grad():
+            torch.testing.assert_close(z, bridge.endpoint(proxy, anchor, context, None), rtol=0, atol=0)
+        torch.testing.assert_close(z[:, :, :1], anchor)
+        alignment_loss(predictions, targets, torch.ones(4)).backward()
+        for head in dit.fva_heads.values():
+            self.assertGreater(next(head.parameters()).grad.norm(), 0)
+        self.assertGreater(dit.patch_embedding.weight.grad.norm(), 0)

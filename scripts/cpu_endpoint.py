@@ -6,7 +6,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import torch
 import time
-from train_large import load_large_config, DEFAULT_CONFIG
+from train_large import load_large_config, LEGACY_CONFIG
 from train_bridge import setup_data
 from mask_bridge import MaskBridge
 from mask_conditions import supervision
@@ -14,7 +14,7 @@ from video_dists import FrozenDISTS
 
 if __name__ == '__main__':
     torch.manual_seed(42)
-    cfg=load_large_config(DEFAULT_CONFIG, 'stage2')
+    cfg=load_large_config(LEGACY_CONFIG, 'stage2')
     cfg.update(width=64, height=32, require_native_size=False,
                selected_shards='configs/magpie_preflight_shards.json',expected_pairs=170,
                decoder_gpu_cache_tail=None,decoder_prefetch_cache=False)

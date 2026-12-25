@@ -1,0 +1,100 @@
+{
+  "default_stage": "stage1",
+  "model_dir": "models/Wan2.2-TI2V-5B",
+  "dataset_dir": "data/FastRender",
+  "selected_shards": "configs/magpie_all_shards.json",
+  "default_proxy_type": "graybox",
+  "prompt_index": null,
+  "use_text_conditioning": false,
+  "loss_math_dtype": "bfloat16",
+  "compact_wan_timestep": true,
+  "width": 1344,
+  "height": 768,
+  "require_native_size": true,
+  "fps": 24,
+  "bridge_start_time": 0.66,
+  "bridge_sigma": 0.0,
+  "seed": 42,
+  "weight_decay": 0.01,
+  "gradient_clip": 1.0,
+  "ema_decay": 0.995,
+  "global_batch_size": 16,
+  "gradient_accumulation_steps": null,
+  "data_workers": 2,
+  "save_every": 100,
+  "validation": {
+    "data_dir": "data/FastRender/validation",
+    "cases": [
+      "magpie/scene09_player1_029250",
+      "magpie/scene09_player4_039250",
+      "magpie/scene09_player6_044250",
+      "magpie/scene19_player11_017750",
+      "magpie/scene19_player23_000500"
+    ]
+  },
+  "log_every": 10,
+  "micro_batch_size": 1,
+  "source_frames": 158,
+  "expected_pairs": 30597,
+  "drop_last": false,
+  "pad_epoch_to_global_batch": true,
+  "curriculum": {
+    "split_seed": 42,
+    "stage1_pairs": 9600,
+    "stage1": {
+      "max_steps": 3000,
+      "learning_rate": 2e-05,
+      "lr_warmup_steps": 50,
+      "output_dir": "output/FVA/stage1",
+      "frames": 33,
+      "segments_per_video": 5,
+      "epochs": 1,
+      "fva_ratio": 0.1
+    },
+    "stage2": {
+      "max_steps": 2626,
+      "learning_rate": 1e-05,
+      "output_dir": "output/FVA/stage2",
+      "segments_per_video": 1,
+      "fva_ratio": 0.1
+    }
+  },
+  "memory_limit_gib": 79.2,
+  "allocator_reserve_gib": 0,
+  "inference_steps": 1,
+  "frames": 161,
+  "epochs": 2,
+  "loss_micro_batch_size": 1,
+  "vae_encoder_chunk_size": 1,
+  "decoder_chunk_size": 1,
+  "decoder_gpu_cache_tail": 0,
+  "decoder_retain_lowres_stages": 0,
+  "decoder_prefetch_cache": false,
+  "checkpoint_endpoint": true,
+  "dit_retained_tail_blocks": 0,
+  "decoder_max_gpu_cache_tail": 0,
+  "dists": {
+    "vgg": "models/vgg16.pth",
+    "weights": "models/dists.pt",
+    "microbatch": 1,
+    "scale_schedule": [
+      1
+    ],
+    "calibration_samples": 8,
+    "decoder_ratio": 0.3,
+    "dists_ratio": 0.5
+  },
+  "latent_weight": 1.0,
+  "preflight_reserve_optimizer_state": true,
+  "fva": {
+    "layers": [
+      8,
+      16,
+      24
+    ],
+    "stride": 16,
+    "r_min": 0.5,
+    "r_max": 0.75,
+    "change_boost": 2.0
+  }
+}

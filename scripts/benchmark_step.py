@@ -104,7 +104,7 @@ def measure(cfg):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("stage1", "stage2"))
-    parser.add_argument("--config", default=tr.DEFAULT_CONFIG)
+    parser.add_argument("--config", default=tr.LEGACY_CONFIG)
     parser.add_argument("--chunk", type=int, choices=(1, 2))
     parser.add_argument("--checkpoint", help="Stage one DiT directory to load in stage two")
     parser.add_argument("--dry-run", action="store_true", help="Check sample IDs and settings on CPU")

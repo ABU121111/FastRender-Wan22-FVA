@@ -5,7 +5,8 @@ from diffsynth.models.wan_video_dit import sinusoidal_embedding_1d
 from diffsynth.pipelines.wan_video import model_fn_wan_video
 
 
-def wan_velocity(dit, latents, timestep, context, *, fuse_vae_embedding_in_latents, use_gradient_checkpointing, slots=None):
+def wan_velocity(dit, latents, timestep, context, *, fuse_vae_embedding_in_latents, use_gradient_checkpointing, slots=None,
+                 feature_indices=None, teacher=False):
     compact_time = getattr(dit, "fastrender_compact_time", False)
     if timestep.numel() == 1 and not compact_time:
         return model_fn_wan_video(
@@ -53,8 +54,14 @@ def wan_velocity(dit, latents, timestep, context, *, fuse_vae_embedding_in_laten
         return torch.cat((values[:, :1], values[:, 1:].expand(-1, frames - 1, *values.shape[2:])), dim=1)
 
     token_modulation = by_frame(modulation) if compact_time else spread(modulation)
-    for block in dit.blocks:
+    features = []
+    for layer, block in enumerate(dit.blocks, 1):
         tokens = block(tokens, context, None, freqs, t_mod_seq=token_modulation)
+        if feature_indices is not None and str(layer) in dit.fva_heads:
+            # Post-residual hidden state of the complete block, before the next block.
+            features.append(tokens.index_select(1, feature_indices))
+            if teacher and len(features) == len(dit.fva_heads):
+                return tuple(features)
     if compact_time:
         head = dit.head
         shift, scale = (head.modulation.unsqueeze(0).to(time) + by_frame(time).unsqueeze(2)).unbind(2)
@@ -62,4 +69,8 @@ def wan_velocity(dit, latents, timestep, context, *, fuse_vae_embedding_in_laten
         tokens = head.head((normalized * (1 + scale[:, :, None, :]) + shift[:, :, None, :]).flatten(1, 2))
     else:
         tokens = dit.head(tokens, spread(time))
-    return dit.unpatchify(tokens, (frames, height, width))
+    velocity = dit.unpatchify(tokens, (frames, height, width))
+    if feature_indices is None:
+        return velocity
+    projected = tuple(head(hidden) for head, hidden in zip(dit.fva_heads.values(), features, strict=True))
+    return velocity, projected

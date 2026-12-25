@@ -72,8 +72,45 @@ class BF16AdamW(torch.optim.Optimizer):
                 restored[name] = tensor.to(device=shard.device, dtype=shard.dtype)
             self.state[param] = restored
 
+    @torch.no_grad()
+    def initialize_ema(self):
+        """Snapshot a loaded teacher before loading the online checkpoint."""
+        for group in self.param_groups:
+            for param in group["params"]:
+                weights = local_tensor(param)
+                state = self.state[param]
+                if state:
+                    raise RuntimeError("EMA initialization requires a new optimizer")
+                self._init_moments(state, weights)
+                state["ema"] = weights.clone()
+                state["seeded"] = True
+
     @contextmanager
-    def ema_parameters(self):
+    def ema_parameters(self, *, swap=False):
+        if swap:
+            # Bounded GPU scratch, no per-microbatch CPU roundtrip or second DiT.
+            with torch.no_grad():
+                pairs = []
+                for group in self.param_groups:
+                    for param in group["params"]:
+                        state = self.state.get(param)
+                        if state and "ema" in state and (state["step"] or state.get("seeded")):
+                            pairs.append((local_tensor(param), state["ema"]))
+
+                def exchange():
+                    for shard, avg in pairs:
+                        for a, b in zip(shard.view(-1).split(self.chunk_size),
+                                        avg.view(-1).split(self.chunk_size), strict=True):
+                            scratch = a.clone()
+                            a.copy_(b)
+                            b.copy_(scratch)
+
+                exchange()
+                try:
+                    yield
+                finally:
+                    exchange()
+            return
         backups = []
         with torch.no_grad():
             try:
@@ -119,7 +156,7 @@ class BF16AdamW(torch.optim.Optimizer):
                     denom = second.sqrt().div_(scale).add_(group["eps"])
                     update = weight.mul(decay_update).addcdiv_(first, denom, value=-step_size)
                     stochastic_add_(weight, update)
-                if step == 1 and "ema" in state:
+                if step == 1 and "ema" in state and not state.pop("seeded", False):
                     state["ema"].copy_(weights)
                 elif "ema" in state:
                     for average, weight in zip(state["ema"].view(-1).split(self.chunk_size), pieces[0], strict=True):
