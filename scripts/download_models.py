@@ -10,8 +10,15 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-BMT_ROOT = Path(os.environ.get("BM_ROOT", Path(__file__).resolve().parents[3]))
-DEFAULT_MODEL_ROOT = Path(os.environ.get("MODEL_ROOT", str(BMT_ROOT / "model")))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+BMT_ROOT = os.environ.get("BM_ROOT")
+if BMT_ROOT is None and PROJECT_ROOT.parent.name == "code":
+    if (PROJECT_ROOT.parent / "FastRender-pcflow2").is_dir():
+        BMT_ROOT = PROJECT_ROOT.parent.parent
+DEFAULT_MODEL_ROOT = Path(
+    os.environ.get("MODEL_ROOT")
+    or (Path(BMT_ROOT) / "model" if BMT_ROOT else PROJECT_ROOT / "models")
+)
 
 # timm republishes the original torchvision VGG16 weights. FrozenDISTS reads
 # only features.*, whose names and shapes match both checkpoint formats.
@@ -106,7 +113,7 @@ def download_file(destination, sources):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_MODEL_ROOT,
-                        help="Directory for vgg16.pth and dists.pt (defaults to $MODEL_ROOT or $BM_ROOT/model)")
+                        help="Directory for vgg16.pth and dists.pt (defaults to MODEL_ROOT, BM_ROOT/model, or repository models/)")
     args = parser.parse_args()
     output = args.output.expanduser().resolve()
     print(f"Loss weight directory: {output}", flush=True)

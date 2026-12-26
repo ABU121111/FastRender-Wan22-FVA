@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [FVA 训练方法](fva.md) · [旧掩码版训练方法](training.md)
 
-下面的命令在 Linux 项目根目录执行。已具备上游项目环境时，可直接复用 `.venv`，或设置 `export PYTHON=/path/to/venv/bin/python` 供训练启动器使用。脚本中的相对路径以仓库根目录为准。
+下面的命令在 Linux 项目根目录执行。已具备上游项目环境时，可直接复用 `.venv`，或设置 `export PYTHON=.venv/bin/python` 供训练启动器使用。脚本中的相对路径以仓库根目录为准。
 
 ## Python 环境
 

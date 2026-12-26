@@ -14,14 +14,14 @@
 
 ### 正式训练
 
-在原来的 `bmt/code` 下克隆本仓库，与 `FastRender-pcflow2` 并列。启动脚本自动将仓库上两级目录识别为 `BM_ROOT`。如果仓库放在其他位置，可设置 `export BM_ROOT=/path/to/bmt`。
+可在任意目录克隆本仓库。独立安装时，脚本使用仓库内的 `.venv/bin/python`（未安装时使用 PATH 中的 `python3`），模型和数据路径读取训练配置，默认位于仓库的 `models/` 和 `data/FastRender/`。
 
-启动脚本沿用 MaskDISTS 的 Inspire 环境和模型目录。默认使用 `$BM_ROOT/code/FastRender-pcflow2/.venv/bin/python`、`$BM_ROOT/data/FastRender` 及 `$BM_ROOT/model` 下的 `Wan2.2-TI2V-5B/`、`vgg16.pth` 和 `dists.pt`。已有权重时只运行训练命令即可。启动训练不会下载权重。
+如果仓库和 `FastRender-pcflow2` 都在同一个 BMT 的 `code/` 目录下，脚本会自动复用 BMT 环境、模型和数据。仓库位于其他目录时，也可设置 `BM_ROOT` 指向已有的 BMT 目录。已有权重时只运行训练命令即可。启动训练不会下载权重。
 
 两个阶段的在线分支和 EMA 分支都固定首帧时间步为 0，后续时间步为 660。每条样本的混合比例 r 只影响 EMA 输入。
 
 ```bash
-# 在 bmt/code 下首次使用
+# 首次使用
 git clone https://github.com/ABU121111/FastRender-Wan22-FVA.git
 cd FastRender-Wan22-FVA
 # 仅在缺少 VGG16 或 DISTS 权重时运行 bash scripts/download_models.sh
@@ -70,7 +70,7 @@ FVA 的 `memory_limit_gib` 默认为 `"auto"`，训练和推理按每张卡的 C
 
 ### Inspire 一键下载和训练
 
-已按现有 BMT 目录配置。默认复用 `bmt/code/FastRender-pcflow2/.venv/bin/python`、`bmt/model/Wan2.2-TI2V-5B` 和 `bmt/data/FastRender`。依赖清单与 CRD 仓库相同。
+检测到 BMT 布局时复用 `bmt/code/FastRender-pcflow2/.venv/bin/python`、`bmt/model/Wan2.2-TI2V-5B` 和 `bmt/data/FastRender`。依赖清单与 CRD 仓库相同。
 
 在本仓库根目录执行以下命令。下载脚本将两个视觉权重写入 `bmt/model/vgg16.pth` 和 `bmt/model/dists.pt`，优先使用 `hf-mirror.com`，失败后尝试官方源，支持断点续传和 SHA-256 校验。VGG 镜像采用 timm 发布的原始 torchvision 参数，文件封装与官方 `.pth` 不同，加载时提取相同的 `features.*` 张量。
 
@@ -83,7 +83,7 @@ CONFIG=configs/train_maskdists.json bash scripts/launch_training.sh
 
 每阶段仅保留最新检查点，默认输出到 `output/MaskDISTS/stage1` 和 `output/MaskDISTS/stage2`，验证视频按步骤全部保留。仅启动指定阶段可用 `bash scripts/launch_training.sh stage1` 或 `bash scripts/launch_training.sh stage2`。第二阶段需要本项目第一阶段的检查点。
 
-可用 `BM_ROOT` 覆盖 BMT 根目录，`PYTHON`、`MODEL_ROOT`、`WAN_MODEL_DIR`、`DATASET_DIR`、`OUTPUT_ROOT` 和 `NPROC_PER_NODE` 可分别覆盖默认路径或卡数。下载脚本也支持 `--output /path/to/model`，训练时相应设置 `MODEL_ROOT`。等强配置使用 `CONFIG=configs/train_maskdists_equal.json bash scripts/launch_training.sh`，第二阶段输出到 `stage2_equal`。
+可用 `BM_ROOT` 覆盖 BMT 根目录，`PYTHON`、`MODEL_ROOT`、`WAN_MODEL_DIR`、`DATASET_DIR`、`OUTPUT_ROOT` 和 `NPROC_PER_NODE` 可分别覆盖默认路径或卡数。下载脚本也支持 `--output models`，训练时相应设置 `MODEL_ROOT`。等强配置使用 `CONFIG=configs/train_maskdists_equal.json bash scripts/launch_training.sh`，第二阶段输出到 `stage2_equal`。
 
 ### 上游启动方式
 
